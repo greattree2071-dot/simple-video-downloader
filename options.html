@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>設定</title>
+<style>body{font:14px sans-serif;max-width:560px;margin:20px}label{display:block;margin:12px 0 4px;font-weight:bold}input[type=text],input[type=number],select,textarea{width:100%;box-sizing:border-box}small{color:#666}</style>
+<h2>Simple Video Downloader 設定</h2>
+<label>檔名範本</label><input type="text" id="filename"><small>可用 {title} {host} {date}</small>
+<label>下載子資料夾(位於瀏覽器預設下載目錄/ ~/Downloads 之下)</label><input type="text" id="folder">
+<label>並行下載數</label><input type="number" id="concurrency" min="1" max="16">
+<label>預設畫質</label><select id="quality"><option value="highest">最高</option><option value="lowest">最低</option></select>
+<label>預設格式</label><select id="format"><option>mp4</option><option>mkv</option><option>mp3</option></select>
+<label><input type="checkbox" id="preferNative"> 優先使用 Native Host (ffmpeg)</label>
+<label>Native Host 名稱</label><input type="text" id="host">
+<label>黑名單網域(每行一個)</label><textarea id="blacklist" rows="4"></textarea>
+<p><button id="save">儲存</button> <button id="test">測試 Native Host</button> <span id="msg"></span></p>
+<script src="lib.js"></script><script src="options.js"></script>
