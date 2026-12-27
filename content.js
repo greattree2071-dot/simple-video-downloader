@@ -82,6 +82,32 @@ function getPageThumb() {
   return '';
 }
 
+const GENERIC_VIDEO_LABEL = /^(video(\s+player)?|html5\s+video|youtube\s+video\s+player|影片播放器|youtube\s*影片播放器|视频播放器|媒體播放器|player)$/i;
+
+function getPageTitle() {
+  for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+    try {
+      const data = JSON.parse(s.textContent);
+      const list = Array.isArray(data) ? data : (data['@graph'] || [data]);
+      for (const obj of list) {
+        if (!obj || typeof obj !== 'object') continue;
+        const type = String(obj['@type'] || '');
+        if (/VideoObject/i.test(type) && typeof obj.name === 'string' && obj.name.trim()) {
+          return obj.name.trim();
+        }
+      }
+    } catch {}
+  }
+  for (const q of ['meta[property="og:title"]', 'meta[name="twitter:title"]']) {
+    const val = document.querySelector(q)?.getAttribute('content')?.trim();
+    if (val) return val;
+  }
+  return (document.title || '')
+    .replace(/^\(\d+\)\s*/, '')
+    .replace(/\s*[-–—|]\s*(YouTube|Vimeo|Bilibili|哔哩哔哩.*|Twitch)\s*$/i, '')
+    .trim();
+}
+
 function metaFromVideo(v) {
   const poster = absUrl(v.getAttribute('poster') || v.poster);
   const { dataUrl, dark } = captureFrame(v);
@@ -93,8 +119,9 @@ function metaFromVideo(v) {
   const duration = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration) : 0;
   const width = v.videoWidth || 0;
   const height = v.videoHeight || 0;
-  const title = (v.getAttribute('title') || v.getAttribute('aria-label') || '').trim();
-  return { thumb, thumbFallback: false, duration, width, height, title };
+  let title = (v.getAttribute('title') || v.getAttribute('aria-label') || '').trim();
+  if (GENERIC_VIDEO_LABEL.test(title)) title = '';
+  return { thumb, thumbFallback: false, duration, width, height, title, pageTitle: getPageTitle() };
 }
 
 function findBestVideo(targetUrl) {
@@ -624,7 +651,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
   if (msg.type === 'get-media-meta') {
     const v = findBestVideo(msg.url);
-    const meta = v ? metaFromVideo(v) : { thumb: '', thumbFallback: false, duration: 0, width: 0, height: 0, title: '' };
+    const meta = v ? metaFromVideo(v) : { thumb: '', thumbFallback: false, duration: 0, width: 0, height: 0, title: '', pageTitle: getPageTitle() };
     if (!meta.thumb) {
       const pt = getPageThumb();
       if (pt) { meta.thumb = pt; meta.thumbFallback = true; }

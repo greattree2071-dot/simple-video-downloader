@@ -1,7 +1,15 @@
 const $ = id => document.getElementById(id);
-const fmtSize = n => n ? (n / 1048576).toFixed(1) + ' MB' : '';
 const STATUS_LABEL = { running: '下載中', done: '完成', error: '失敗', cancelled: '已取消' };
 const PLAY_SVG = '<svg class="thumb-ph" viewBox="0 0 24 24" fill="#fff"><path d="M8 5v14l11-7z"/></svg>';
+const GENERIC_FILENAME = /^(index|master|playlist|manifest|media|video|stream|chunklist|hls|dash|play|watch|clip|segment)[^/]*\.(m3u8|mpd|mp4|webm|m4v|mov|mkv)?$|^[0-9a-f_-]{12,}(\.[a-z0-9]+)?$/i;
+
+function fmtSize(bytes, approx = false) {
+  if (!bytes || bytes <= 0 || !Number.isFinite(bytes)) return '';
+  const p = approx ? '≈ ' : '';
+  if (bytes >= 1073741824) return p + (bytes / 1073741824).toFixed(2) + ' GB';
+  if (bytes >= 1048576) return p + (bytes / 1048576).toFixed(1) + ' MB';
+  return p + Math.max(1, Math.round(bytes / 1024)) + ' KB';
+}
 
 function fmtDur(sec) {
   sec = Math.round(sec || 0);
@@ -13,6 +21,13 @@ function fmtDur(sec) {
   return h ? `${h}:${p(m)}:${p(s)}` : `${m}:${p(s)}`;
 }
 
+function cleanPageTitle(t) {
+  return String(t || '')
+    .replace(/^\(\d+\)\s*/, '')
+    .replace(/\s*[-–—|]\s*(YouTube|Vimeo|Bilibili|哔哩哔哩.*|Twitch)\s*$/i, '')
+    .trim();
+}
+
 function urlLabel(raw) {
   try {
     const u = new URL(raw);
@@ -21,6 +36,20 @@ function urlLabel(raw) {
   } catch {
     return raw;
   }
+}
+
+function urlHost(raw) {
+  try { return new URL(raw).hostname; } catch { return ''; }
+}
+
+function displayTitle(it, tabTitle) {
+  if (it.title) return it.title;
+  const fname = urlLabel(it.url);
+  const page = it.pageTitle || cleanPageTitle(tabTitle);
+  if (it.kind !== 'file' || GENERIC_FILENAME.test(fname)) {
+    return page || fname;
+  }
+  return fname || page;
 }
 
 function extLabel(it) {
@@ -213,13 +242,13 @@ function renderDownloads(jobs) {
     }
   };
 
-  // 請背景重新對尚未有縮圖的項目向分頁取一次畫面
-  if (items.some(it => !it.thumb || it.thumbFallback)) {
+  // 請背景重新對尚未有縮圖或標題的項目向分頁取一次資訊
+  if (items.some(it => !it.thumb || it.thumbFallback || !it.pageTitle)) {
     chrome.runtime.sendMessage({ target: 'background', type: 'refresh-thumbs', tabId: tab.id }).catch(() => {});
   }
 
   const list = $('list');
-  const itemViews = new Map(); // url -> { update(it) }
+  const itemViews = new Map(); // url -> { el, update(it) }
   let host = '';
   try { host = new URL(tab.url).hostname; } catch {}
 
@@ -233,7 +262,15 @@ function renderDownloads(jobs) {
       list.className = '';
     }
 
-    const state = { thumb: it.thumb || '', thumbFallback: !!it.thumbFallback };
+    const state = {
+      thumb: it.thumb || '',
+      thumbFallback: !!it.thumbFallback,
+      duration: it.duration || 0,
+      size: it.kind === 'file' ? (it.size || 0) : 0,
+      title: it.title || '',
+      pageTitle: it.pageTitle || ''
+    };
+    let variants = [];
 
     const div = document.createElement('div');
     div.className = 'item';
@@ -259,8 +296,11 @@ function renderDownloads(jobs) {
 
     function setBadges(height, duration) {
       if (height) { resBadge.textContent = height + 'p'; resBadge.hidden = false; }
-      const d = fmtDur(duration);
-      if (d) { durBadge.textContent = d; durBadge.hidden = false; }
+      if (duration) {
+        state.duration = Math.round(duration);
+        const d = fmtDur(duration);
+        if (d) { durBadge.textContent = d; durBadge.hidden = false; }
+      }
     }
 
     function showImage(src) {
@@ -279,6 +319,50 @@ function renderDownloads(jobs) {
 
     let fallbackThumb = it.thumb || '';
 
+    // 右側資訊與操作區
+    const body = document.createElement('div');
+    body.className = 'item-body';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'item-title';
+    const refreshTitle = cur => {
+      const t = displayTitle(cur, tab.title);
+      titleEl.textContent = t;
+      titleEl.title = `${t}\n${cur.url}`;
+    };
+    refreshTitle(it);
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'item-meta';
+
+    const row = document.createElement('div');
+    row.className = 'row';
+    const q = document.createElement('select');
+    q.hidden = it.kind === 'file';
+    const f = document.createElement('select');
+    for (const x of ['mp4', 'mkv', 'mp3']) {
+      f.append(new Option(x === 'mp3' ? 'mp3 (僅音訊)' : x + (x === 'mkv' ? ' (native)' : ''), x));
+    }
+    f.value = S.format;
+    const btn = document.createElement('button');
+    btn.className = 'btn';
+    btn.textContent = '下載';
+
+    function refreshMetaText() {
+      let sizeStr = '';
+      if (it.kind === 'file') {
+        sizeStr = fmtSize(state.size, false);
+      } else {
+        const v = variants[+q.value] || variants[0];
+        if (v?.bandwidth && state.duration > 0) {
+          sizeStr = fmtSize((v.bandwidth / 8) * state.duration, true);
+        }
+      }
+      const parts = [sizeStr, urlHost(it.url) || it.url].filter(Boolean);
+      metaEl.textContent = parts.join(' · ');
+      metaEl.title = it.url;
+    }
+
     function showDirectVideoPreview(url) {
       if (mediaEl) mediaEl.remove();
       usingVideoPreview = true;
@@ -290,6 +374,7 @@ function renderDownloads(jobs) {
       v.src = url;
       v.onloadedmetadata = () => {
         setBadges(v.videoHeight, v.duration);
+        refreshMetaText();
         try {
           const t = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(1, v.duration * 0.1) : 0.1;
           v.currentTime = t;
@@ -314,65 +399,51 @@ function renderDownloads(jobs) {
       showImage(it.thumb);
     }
 
-    // 右側資訊與操作區
-    const body = document.createElement('div');
-    body.className = 'item-body';
-
-    const titleEl = document.createElement('div');
-    titleEl.className = 'item-title';
-    titleEl.textContent = it.title || urlLabel(it.url);
-    titleEl.title = it.url;
-
-    const metaEl = document.createElement('div');
-    metaEl.className = 'item-meta';
-    const updateMetaText = cur => {
-      const parts = [fmtSize(cur.size), cur.url].filter(Boolean);
-      metaEl.textContent = parts.join(' · ');
-      metaEl.title = cur.url;
-    };
-    updateMetaText(it);
-
-    const row = document.createElement('div');
-    row.className = 'row';
-    const q = document.createElement('select');
-    q.hidden = it.kind === 'file';
-    const f = document.createElement('select');
-    for (const x of ['mp4', 'mkv', 'mp3']) {
-      f.append(new Option(x === 'mp3' ? 'mp3 (僅音訊)' : x + (x === 'mkv' ? ' (native)' : ''), x));
-    }
-    f.value = S.format;
-    const btn = document.createElement('button');
-    btn.className = 'btn';
-    btn.textContent = '下載';
-
     row.append(q, f, btn);
     body.append(titleEl, metaEl, row);
     div.append(thumbBox, body);
     list.append(div);
 
-    let variants = [];
-    if (it.kind !== 'file') {
-      q.append(new Option('載入畫質…', ''));
-      listVariants(it.url, it.kind).then(v => {
-        variants = v;
-        q.textContent = '';
-        if (!v.length) q.append(new Option('預設', ''));
-        v.forEach((x, i) => q.append(new Option(x.label, i)));
-        if (S.quality === 'lowest' && v.length) q.value = v.length - 1;
-        if (v[0]?.height && resBadge.hidden) setBadges(v[0].height, 0);
-      }).catch(e => {
-        q.textContent = '';
-        q.append(new Option(e.message, ''));
-        btn.disabled = true;
-      });
+    function applyVariants(vList) {
+      variants = vList || [];
+      q.textContent = '';
+      if (!variants.length) {
+        q.append(new Option('預設', ''));
+      } else {
+        variants.forEach((x, i) => q.append(new Option(x.label, i)));
+        if (S.quality === 'lowest') q.value = String(variants.length - 1);
+        const sel = variants[+q.value] || variants[0];
+        if (sel?.height) setBadges(sel.height, 0);
+      }
+      refreshMetaText();
     }
+
+    q.onchange = () => {
+      const sel = variants[+q.value];
+      if (sel?.height) setBadges(sel.height, 0);
+      refreshMetaText();
+    };
+
+    if (it.kind !== 'file') {
+      if (Array.isArray(it.variants) && it.variants.length) {
+        applyVariants(it.variants);
+      } else {
+        q.append(new Option('載入畫質…', ''));
+        listVariants(it.url, it.kind).then(applyVariants).catch(e => {
+          q.textContent = '';
+          q.append(new Option(e.message, ''));
+          btn.disabled = true;
+        });
+      }
+    }
+    refreshMetaText();
 
     btn.onclick = async () => {
       const v = variants[+q.value] || null;
       const job = {
         url: it.url,
         kind: it.kind,
-        title: it.title || tab.title,
+        title: state.title || state.pageTitle || cleanPageTitle(tab.title) || tab.title,
         host,
         referer: tab.url,
         thumb: state.thumb || fallbackThumb || '',
@@ -384,10 +455,18 @@ function renderDownloads(jobs) {
     };
 
     itemViews.set(it.url, {
+      el: div,
       update(next) {
         setBadges(next.height, next.duration);
-        if (next.title) titleEl.textContent = next.title;
-        updateMetaText(next);
+        if (next.title) state.title = next.title;
+        if (next.pageTitle) state.pageTitle = next.pageTitle;
+        if (next.kind === 'file' && next.size) state.size = next.size;
+        refreshTitle(next);
+        if (Array.isArray(next.variants) && next.variants.length && !variants.length) {
+          applyVariants(next.variants);
+        } else {
+          refreshMetaText();
+        }
         if (next.thumb && (!state.thumb || (state.thumbFallback && !next.thumbFallback))) {
           fallbackThumb = next.thumb;
           if (!usingVideoPreview) {
@@ -400,12 +479,24 @@ function renderDownloads(jobs) {
     });
   }
 
-  if (!items.length) {
-    list.className = 'empty';
-    list.textContent = '尚未偵測到影片(請先播放影片)';
-  } else {
-    items.forEach(appendVideoItem);
+  function syncVideoList(nextList) {
+    $('count-videos').textContent = String(nextList.length);
+    const keep = new Set(nextList.map(x => x.url));
+    for (const [url, view] of itemViews.entries()) {
+      if (!keep.has(url)) {
+        view.el.remove();
+        itemViews.delete(url);
+      }
+    }
+    if (!nextList.length) {
+      list.className = 'empty';
+      list.textContent = '尚未偵測到影片(請先播放影片)';
+      return;
+    }
+    nextList.forEach(appendVideoItem);
   }
+
+  syncVideoList(items);
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'session') return;
@@ -413,9 +504,7 @@ function renderDownloads(jobs) {
       renderDownloads(changes.downloads.newValue || []);
     }
     if (changes[key]) {
-      const nextList = changes[key].newValue || [];
-      $('count-videos').textContent = String(nextList.length);
-      nextList.forEach(appendVideoItem);
+      syncVideoList(changes[key].newValue || []);
     }
   });
 })();

@@ -43,10 +43,48 @@ function parseHlsMaster(text, base) {
     if (!l.startsWith('#EXT-X-STREAM-INF:')) return;
     const bw = +(l.match(/[:,]BANDWIDTH=(\d+)/) || [])[1] || 0;
     const res = l.match(/RESOLUTION=(\d+)x(\d+)/) || [];
-    let j = i + 1; while (L[j] === '' || L[j].startsWith('#')) j++;
-    out.push({ index: out.length, bandwidth: bw, height: +res[2] || 0, url: abs(L[j], base) });
+    let j = i + 1; while (j < L.length && (L[j] === '' || L[j].startsWith('#'))) j++;
+    if (j < L.length && L[j]) {
+      out.push({ index: out.length, bandwidth: bw, height: +res[2] || 0, url: abs(L[j], base) });
+    }
   });
   return out;
+}
+function parseHlsChildren(text, base) {
+  const urls = new Set();
+  for (const v of parseHlsMaster(text, base)) urls.add(v.url);
+  for (const l of text.split(/\r?\n/)) {
+    const t = l.trim();
+    if (t.startsWith('#EXT-X-MEDIA:') || t.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) {
+      const m = t.match(/URI="([^"]+)"/);
+      if (m) { try { urls.add(abs(m[1], base)); } catch {} }
+    }
+  }
+  return [...urls];
+}
+function parseHlsDuration(text) {
+  let sum = 0;
+  for (const l of text.split(/\r?\n/)) {
+    const m = l.trim().match(/^#EXTINF:([\d.]+)/);
+    if (m) sum += parseFloat(m[1]) || 0;
+  }
+  return Math.round(sum);
+}
+function hlsMasterSig(variants) {
+  return [...variants]
+    .sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth))
+    .map(v => `${v.height}:${Math.round(v.bandwidth / 10000)}`)
+    .join('|');
+}
+function canonicalUrlKey(raw) {
+  try {
+    const u = new URL(raw);
+    for (const k of ['_', 't', 'ts', 'rnd', 'cb', 'cache', 'nc', 'sq']) u.searchParams.delete(k);
+    u.hash = '';
+    return u.origin + u.pathname + (u.searchParams.toString() ? '?' + u.searchParams.toString() : '');
+  } catch {
+    return raw;
+  }
 }
 const hasSeparateAudio = t => /#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI=/.test(t);
 

@@ -33,7 +33,9 @@ async function blacklisted(tabId) {
   } catch { return false; }
 }
 
-const tabQueues = new Map(); // tabId -> Promise
+const tabQueues = new Map();      // tabId -> Promise
+const tabHlsChildren = new Map(); // tabId -> Set<string>
+const tabBaseUrls = new Map();    // tabId -> string (non-hash URL for SPA nav detection)
 
 function mutateTab(tabId, fn) {
   const prev = tabQueues.get(tabId) || Promise.resolve();
@@ -49,6 +51,47 @@ function mutateTab(tabId, fn) {
   return next;
 }
 
+async function syncTabBadge(tabId, count) {
+  const jobs = (await chrome.storage.session.get('downloads')).downloads || [];
+  if (!jobs.some(j => j.status === 'running')) {
+    chrome.action.setBadgeText({ tabId, text: count ? String(count) : '' }).catch(() => {});
+    if (count) chrome.action.setBadgeBackgroundColor({ tabId, color: '#d33' }).catch(() => {});
+  }
+}
+
+function recordHlsChildren(tabId, urls) {
+  if (!urls || !urls.length) return;
+  let set = tabHlsChildren.get(tabId);
+  if (!set) { set = new Set(); tabHlsChildren.set(tabId, set); }
+  for (const u of urls) {
+    set.add(u);
+    set.add(canonicalUrlKey(u));
+  }
+}
+
+function isKnownHlsChild(tabId, url, list) {
+  const canon = canonicalUrlKey(url);
+  const set = tabHlsChildren.get(tabId);
+  if (set && (set.has(url) || set.has(canon))) return true;
+  if (list) {
+    for (const d of list) {
+      if (d.childUrls && (d.childUrls.includes(url) || d.childUrls.some(c => canonicalUrlKey(c) === canon))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isSubPlaylistOfExistingMaster(item, list) {
+  if (item.kind !== 'hls' || item.isMaster) return false;
+  // 如 manifest.googlevideo.com/api/manifest/hls_playlist/... 在同 frame 已有 hls_variant 主清單時屬於子清單
+  if (/manifest\.googlevideo\.com\/api\/manifest\/hls_playlist\//i.test(item.url)) {
+    return list.some(d => d.kind === 'hls' && d.isMaster && d.frameId === item.frameId);
+  }
+  return false;
+}
+
 function mergeMeta(target, src) {
   let changed = false;
   if (src.thumb && (!target.thumb || (target.thumbFallback && !src.thumbFallback))) {
@@ -60,7 +103,8 @@ function mergeMeta(target, src) {
   if (src.width && !target.width) { target.width = src.width; changed = true; }
   if (src.height && !target.height) { target.height = src.height; changed = true; }
   if (src.title && !target.title) { target.title = src.title; changed = true; }
-  if (src.size && !target.size) { target.size = src.size; changed = true; }
+  if (src.pageTitle && !target.pageTitle) { target.pageTitle = src.pageTitle; changed = true; }
+  if (target.kind === 'file' && src.size && !target.size) { target.size = src.size; changed = true; }
   if (typeof src.frameId === 'number' && typeof target.frameId !== 'number') {
     target.frameId = src.frameId;
     changed = true;
@@ -71,12 +115,12 @@ function mergeMeta(target, src) {
 async function queryFrameMeta(tabId, url, frameId) {
   try {
     const meta = await chrome.tabs.sendMessage(tabId, { type: 'get-media-meta', url }, { frameId });
-    if (meta && (meta.thumb || meta.duration || meta.height)) return meta;
+    if (meta && (meta.thumb || meta.duration || meta.height || meta.pageTitle)) return meta;
   } catch {}
   if (frameId !== 0) {
     try {
       const topMeta = await chrome.tabs.sendMessage(tabId, { type: 'get-media-meta', url }, { frameId: 0 });
-      if (topMeta && (topMeta.thumb || topMeta.duration || topMeta.height)) return topMeta;
+      if (topMeta && (topMeta.thumb || topMeta.duration || topMeta.height || topMeta.pageTitle)) return topMeta;
     } catch {}
   }
   return null;
@@ -98,25 +142,109 @@ async function enrichItemMeta(tabId, url, frameId, allowRetry = true) {
 async function addItem(tabId, item) {
   if (tabId < 0 || await blacklisted(tabId)) return;
   let isNew = false;
+  let listChanged = false;
   let needEnrich = false;
+  let targetUrl = item.url;
+  const canon = canonicalUrlKey(item.url);
+
   const data = await mutateTab(tabId, list => {
-    const existing = list.find(d => d.url === item.url);
-    if (existing) {
-      return mergeMeta(existing, item);
+    if (item.kind === 'hls' && !item.isMaster) {
+      if (isKnownHlsChild(tabId, item.url, list) || isSubPlaylistOfExistingMaster(item, list)) {
+        return false;
+      }
     }
+
+    // 若這是 HLS 主清單:先清掉先前誤收錄的子清單
+    let pruned = false;
+    if (item.kind === 'hls' && item.isMaster) {
+      const childSet = new Set();
+      for (const c of (item.childUrls || [])) {
+        childSet.add(c);
+        childSet.add(canonicalUrlKey(c));
+      }
+      for (let i = list.length - 1; i >= 0; i--) {
+        const d = list[i];
+        if (d.kind !== 'hls' || d.isMaster) continue;
+        const isChild = childSet.has(d.url) || childSet.has(canonicalUrlKey(d.url))
+          || (/manifest\.googlevideo\.com\/api\/manifest\/hls_playlist\//i.test(d.url) && d.frameId === item.frameId);
+        if (isChild) {
+          list.splice(i, 1);
+          pruned = true;
+        }
+      }
+    }
+
+    // 查找重複項目:同網址、同 canonical URL、或同 frame 相同畫質結構的 HLS 主清單
+    let existing = list.find(d => d.url === item.url);
+    if (!existing && item.kind === 'hls' && item.isMaster && item.masterSig) {
+      existing = list.find(d => d.kind === 'hls' && d.isMaster && d.frameId === item.frameId && d.masterSig === item.masterSig);
+    }
+    if (!existing && (item.kind === 'hls' || item.kind === 'dash')) {
+      existing = list.find(d => d.kind === item.kind && d.frameId === item.frameId && canonicalUrlKey(d.url) === canon);
+    }
+
+    if (existing) {
+      let changed = pruned;
+      if (item.url !== existing.url) { existing.url = item.url; changed = true; }
+      if (item.isMaster && !existing.isMaster) { existing.isMaster = true; changed = true; }
+      if (item.masterSig) existing.masterSig = item.masterSig;
+      if (item.variants && item.variants.length) { existing.variants = item.variants; changed = true; }
+      if (item.childUrls && item.childUrls.length) {
+        const merged = new Set([...(existing.childUrls || []), ...item.childUrls]);
+        existing.childUrls = [...merged].slice(0, 80);
+        changed = true;
+      }
+      existing.time = Math.max(existing.time || 0, item.time || 0);
+      if (mergeMeta(existing, item)) changed = true;
+      targetUrl = existing.url;
+      listChanged = changed;
+      return changed;
+    }
+
     list.push(item);
     isNew = true;
-    needEnrich = !item.thumb || !!item.thumbFallback;
+    listChanged = true;
+    needEnrich = !item.thumb || !!item.thumbFallback || !item.pageTitle;
     return true;
   });
-  if (isNew) {
-    const jobs = (await chrome.storage.session.get('downloads')).downloads || [];
-    if (!jobs.some(j => j.status === 'running')) {
-      chrome.action.setBadgeText({ tabId, text: String(data.length) }).catch(() => {});
-      chrome.action.setBadgeBackgroundColor({ tabId, color: '#d33' }).catch(() => {});
+
+  if (isNew || listChanged) {
+    await syncTabBadge(tabId, data.length);
+  }
+  if (isNew && needEnrich) {
+    enrichItemMeta(tabId, targetUrl, item.frameId, true);
+  }
+}
+
+async function handleHlsDetected(tabId, item) {
+  if (tabId < 0 || await blacklisted(tabId)) return;
+  if (isKnownHlsChild(tabId, item.url)) return;
+  try {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 8000);
+    const text = await fetchText(item.url, ac.signal).finally(() => clearTimeout(timer));
+    if (text.includes('#EXT-X-STREAM-INF')) {
+      const variants = parseHlsMaster(text, item.url)
+        .sort((a, b) => b.bandwidth - a.bandwidth)
+        .map(v => ({ index: v.index, bandwidth: v.bandwidth, height: v.height, url: v.url, label: label(v) }));
+      const childUrls = parseHlsChildren(text, item.url);
+      recordHlsChildren(tabId, childUrls);
+      await addItem(tabId, {
+        ...item,
+        isMaster: true,
+        masterSig: hlsMasterSig(variants),
+        variants,
+        childUrls: childUrls.slice(0, 80)
+      });
+      return;
     }
-    if (needEnrich) {
-      enrichItemMeta(tabId, item.url, item.frameId, true);
+    // 非主清單(媒體子清單):再次確認是否已被主清單納管
+    if (isKnownHlsChild(tabId, item.url)) return;
+    const dur = parseHlsDuration(text);
+    await addItem(tabId, { ...item, isMaster: false, duration: dur || item.duration || 0 });
+  } catch {
+    if (!isKnownHlsChild(tabId, item.url)) {
+      await addItem(tabId, item);
     }
   }
 }
@@ -124,27 +252,38 @@ async function addItem(tabId, item) {
 chrome.webRequest.onHeadersReceived.addListener(d => {
   const h = d.responseHeaders || [];
   const get = n => (h.find(x => x.name.toLowerCase() === n) || {}).value || '';
-  const mime = get('content-type'), size = parseInt(get('content-length') || '0', 10);
+  const mime = get('content-type'), rawSize = parseInt(get('content-length') || '0', 10);
   if (!(VIDEO_MIME.test(mime) || VIDEO_EXT.test(d.url))) return;
   if (/\.(ts|m4s)(\?|$)/i.test(d.url)) return;
   const kind = kindOf(d.url, mime);
-  if (kind === 'file' && size && size < 100 * 1024) return;
-  addItem(d.tabId, { url: d.url, kind, mime, size, frameId: d.frameId, time: Date.now() });
+  if (kind === 'file' && rawSize && rawSize < 100 * 1024) return;
+  // HLS / DASH 的 Content-Length 只是純文字清單大小(幾 KB),不能當影片大小
+  const item = { url: d.url, kind, mime, size: kind === 'file' ? rawSize : 0, frameId: d.frameId, time: Date.now() };
+  if (kind === 'hls') {
+    handleHlsDetected(d.tabId, item);
+  } else {
+    addItem(d.tabId, item);
+  }
 }, { urls: ['<all_urls>'] }, ['responseHeaders']);
 
 chrome.tabs.onUpdated.addListener(async (tabId, info) => {
-  if (info.status === 'loading' && info.url) {
+  if (!info.url) return;
+  const baseUrl = info.url.split('#')[0];
+  const prevUrl = tabBaseUrls.get(tabId);
+  const urlChanged = prevUrl !== undefined && prevUrl !== baseUrl;
+  tabBaseUrls.set(tabId, baseUrl);
+  if (info.status === 'loading' || urlChanged) {
     tabQueues.delete(tabId);
+    tabHlsChildren.delete(tabId);
     await chrome.storage.session.remove('tab' + tabId);
-    const jobs = (await chrome.storage.session.get('downloads')).downloads || [];
-    if (!jobs.some(j => j.status === 'running')) {
-      chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
-    }
+    await syncTabBadge(tabId, 0);
   }
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
   tabQueues.delete(tabId);
+  tabHlsChildren.delete(tabId);
+  tabBaseUrls.delete(tabId);
   chrome.storage.session.remove('tab' + tabId);
 });
 
@@ -454,9 +593,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // content script 回報偵測到的影片
   if (msg.type === 'found' && sender.tab) {
-    addItem(sender.tab.id, {
+    const kind = kindOf(msg.url, '');
+    const item = {
       url: msg.url,
-      kind: kindOf(msg.url, ''),
+      kind,
       mime: '',
       size: 0,
       frameId: sender.frameId ?? 0,
@@ -466,8 +606,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       width: msg.width || 0,
       height: msg.height || 0,
       title: msg.title || '',
+      pageTitle: msg.pageTitle || '',
       time: Date.now()
-    });
+    };
+    if (kind === 'hls') handleHlsDetected(sender.tab.id, item);
+    else addItem(sender.tab.id, item);
     return;
   }
 
@@ -482,7 +625,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const key = 'tab' + msg.tabId;
       const list = (await chrome.storage.session.get(key))[key] || [];
       for (const it of list) {
-        if (!it.thumb || it.thumbFallback) {
+        if (!it.thumb || it.thumbFallback || !it.pageTitle) {
           enrichItemMeta(msg.tabId, it.url, it.frameId, false);
         }
       }
