@@ -51,9 +51,14 @@ def download(m):
     os.makedirs(folder, exist_ok=True)
     out = unique(os.path.join(folder, f'{name}.{fmt}'))
 
-    hdr = ''.join(f'{k}: {v}\r\n' for k, v in (m.get('headers') or {}).items()
-                  if v and re.fullmatch(r'[A-Za-z-]+', k) and '\n' not in str(v) and '\r' not in str(v))
+    raw_hdrs = m.get('headers') or {}
+    ua = raw_hdrs.get('User-Agent') or ''
+    hdr = ''.join(f'{k}: {v}\r\n' for k, v in raw_hdrs.items()
+                  if k.lower() != 'user-agent' and v and re.fullmatch(r'[A-Za-z-]+', k)
+                  and '\n' not in str(v) and '\r' not in str(v))
     cmd = [ff, '-hide_banner', '-nostdin', '-y', '-protocol_whitelist', 'http,https,tcp,tls,crypto']
+    if ua and '\n' not in str(ua) and '\r' not in str(ua):
+        cmd += ['-user_agent', str(ua)]
     if hdr:
         cmd += ['-headers', hdr]
     cmd += ['-i', url]

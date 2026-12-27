@@ -44,11 +44,27 @@ async function decryptSeg(buf, key, iv, seq, cache, signal) {
   return crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivb }, await ck, buf);
 }
 
+async function ensureHeaders(urls, reqHeaders) {
+  if (!reqHeaders || (!reqHeaders.referer && !reqHeaders.origin)) return;
+  const uniqueHosts = new Map();
+  for (const u of urls) {
+    if (!u) continue;
+    try {
+      const h = new URL(u).hostname;
+      if (!uniqueHosts.has(h)) uniqueHosts.set(h, u);
+    } catch {}
+  }
+  if (!uniqueHosts.size) return;
+  await sendBg({ type: 'ensure-headers', urls: [...uniqueHosts.values()], reqHeaders });
+}
+
 async function jsHls(jobId, job, S, base, signal, reportProgress, log) {
   let url = job.variant?.url || job.url;
+  await ensureHeaders([url], job.reqHeaders);
   let t = await fetchText(url, signal);
   if (t.includes('#EXT-X-STREAM-INF')) {
     url = parseHlsMaster(t, url).sort((a, b) => b.bandwidth - a.bandwidth)[0].url;
+    await ensureHeaders([url], job.reqHeaders);
     t = await fetchText(url, signal);
   }
   const L = t.split(/\r?\n/).map(s => s.trim());
@@ -79,6 +95,7 @@ async function jsHls(jobId, job, S, base, signal, reportProgress, log) {
     }
   }
   if (!segs.length) throw new Error('找不到分段');
+  await ensureHeaders([map, ...segs.map(s => s.url), ...segs.map(s => s.key)], job.reqHeaders);
   const cache = {};
   const bufs = await fetchAll(
     segs.map(s => s.url),
@@ -101,11 +118,13 @@ async function jsHls(jobId, job, S, base, signal, reportProgress, log) {
 }
 
 async function jsDash(jobId, job, S, base, signal, reportProgress, log) {
+  await ensureHeaders([job.url], job.reqHeaders);
   const d = parseDash(await fetchText(job.url, signal), job.url);
   const v = d.video.find(x => x.id === job.variant?.id) || d.video[0];
   const a = d.audio[0];
   const dl = async (rep, name, label, startPct, spanPct) => {
     const urls = [...(rep.init ? [rep.init] : []), ...rep.segments];
+    await ensureHeaders(urls, job.reqHeaders);
     const bufs = await fetchAll(
       urls,
       S.concurrency,

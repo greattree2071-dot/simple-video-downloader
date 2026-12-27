@@ -16,12 +16,12 @@ function makeName(tpl, { title, host }) {
   return sanitize(tpl.replace(/\{title\}/g, title || 'video').replace(/\{host\}/g, host || '').replace(/\{date\}/g, date));
 }
 async function fetchText(url, signal) {
-  const r = await fetch(url, { signal }); if (!r.ok) throw new Error(`${r.status} ${url}`); return r.text();
+  const r = await fetch(url, { signal, credentials: 'include' }); if (!r.ok) throw new Error(`${r.status} ${url}`); return r.text();
 }
 async function fetchBuf(url, tries = 3, signal) {
   for (let k = 0; ; k++) {
     if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-    try { const r = await fetch(url, { signal }); if (!r.ok) throw new Error(r.status + ' ' + url); return await r.arrayBuffer(); }
+    try { const r = await fetch(url, { signal, credentials: 'include' }); if (!r.ok) throw new Error(r.status + ' ' + url); return await r.arrayBuffer(); }
     catch (e) { if (signal?.aborted || k >= tries - 1) throw e; await sleep(500 * (k + 1)); }
   }
 }

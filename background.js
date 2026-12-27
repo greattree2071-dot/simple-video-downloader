@@ -36,6 +36,90 @@ async function blacklisted(tabId) {
 const tabQueues = new Map();      // tabId -> Promise
 const tabHlsChildren = new Map(); // tabId -> Set<string>
 const tabBaseUrls = new Map();    // tabId -> string (non-hash URL for SPA nav detection)
+const reqHeadersByReqId = new Map(); // requestId -> { referer, origin, cookie }
+const cookieByUrl = new Map();       // url or origin -> cookie (記憶體內供 native ffmpeg 使用)
+const hostRuleIds = new Map();       // hostname -> DNR session ruleId
+const ruleIdToHost = new Map();      // ruleId -> hostname
+let nextRuleId = 1000;
+let dnrQueue = Promise.resolve();
+
+function rememberCookie(url, cookie) {
+  if (!cookie || !url) return;
+  if (cookieByUrl.size > 300) {
+    const first = cookieByUrl.keys().next().value;
+    if (first) cookieByUrl.delete(first);
+  }
+  cookieByUrl.set(url, cookie);
+  try { cookieByUrl.set(new URL(url).origin, cookie); } catch {}
+}
+
+function lookupCookie(url) {
+  if (!url) return '';
+  if (cookieByUrl.has(url)) return cookieByUrl.get(url);
+  try { return cookieByUrl.get(new URL(url).origin) || ''; } catch { return ''; }
+}
+
+function cleanHeaderVal(v) {
+  return String(v || '').replace(/[\r\n]/g, '').trim();
+}
+
+function ensureHeaderRule(urls, reqHeaders) {
+  if (!chrome.declarativeNetRequest?.updateSessionRules) return Promise.resolve();
+  const referer = cleanHeaderVal(reqHeaders?.referer);
+  const origin = cleanHeaderVal(reqHeaders?.origin);
+  const hosts = new Set();
+  for (const raw of (urls || [])) {
+    if (!raw) continue;
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        hosts.add(u.hostname.toLowerCase());
+      }
+    } catch {}
+  }
+  if (!hosts.size) return Promise.resolve();
+
+  const run = async () => {
+    const removeRuleIds = [];
+    const addRules = [];
+    const reqHeaderOps = [];
+    if (referer) reqHeaderOps.push({ header: 'Referer', operation: 'set', value: referer });
+    if (origin) reqHeaderOps.push({ header: 'Origin', operation: 'set', value: origin });
+    else reqHeaderOps.push({ header: 'Origin', operation: 'remove' });
+
+    for (const host of hosts) {
+      let id = hostRuleIds.get(host);
+      if (!id) {
+        id = nextRuleId++;
+        if (nextRuleId > 1999) nextRuleId = 1000;
+        const oldHost = ruleIdToHost.get(id);
+        if (oldHost) hostRuleIds.delete(oldHost);
+        hostRuleIds.set(host, id);
+        ruleIdToHost.set(id, host);
+      }
+      removeRuleIds.push(id);
+      const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':');
+      const condition = {
+        tabIds: [-1],
+        resourceTypes: ['main_frame', 'sub_frame', 'xmlhttprequest', 'media', 'image', 'other']
+      };
+      if (isIp) condition.urlFilter = `||${host}/`;
+      else condition.requestDomains = [host];
+      addRules.push({
+        id,
+        priority: 1,
+        action: { type: 'modifyHeaders', requestHeaders: reqHeaderOps },
+        condition
+      });
+    }
+    try {
+      await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds, addRules });
+    } catch {}
+  };
+  const next = dnrQueue.then(run, run);
+  dnrQueue = next.catch(() => {});
+  return next;
+}
 
 function mutateTab(tabId, fn) {
   const prev = tabQueues.get(tabId) || Promise.resolve();
@@ -105,6 +189,15 @@ function mergeMeta(target, src) {
   if (src.title && !target.title) { target.title = src.title; changed = true; }
   if (src.pageTitle && !target.pageTitle) { target.pageTitle = src.pageTitle; changed = true; }
   if (target.kind === 'file' && src.size && !target.size) { target.size = src.size; changed = true; }
+  if (src.reqHeaders && (src.reqHeaders.referer || src.reqHeaders.origin)) {
+    if (!target.reqHeaders || (!target.reqHeaders.referer && src.reqHeaders.referer) || (!target.reqHeaders.origin && src.reqHeaders.origin)) {
+      target.reqHeaders = {
+        referer: src.reqHeaders.referer || target.reqHeaders?.referer || '',
+        origin: src.reqHeaders.origin || target.reqHeaders?.origin || ''
+      };
+      changed = true;
+    }
+  }
   if (typeof src.frameId === 'number' && typeof target.frameId !== 'number') {
     target.frameId = src.frameId;
     changed = true;
@@ -220,6 +313,7 @@ async function handleHlsDetected(tabId, item) {
   if (tabId < 0 || await blacklisted(tabId)) return;
   if (isKnownHlsChild(tabId, item.url)) return;
   try {
+    await ensureHeaderRule([item.url], item.reqHeaders);
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 8000);
     const text = await fetchText(item.url, ac.signal).finally(() => clearTimeout(timer));
@@ -229,6 +323,7 @@ async function handleHlsDetected(tabId, item) {
         .map(v => ({ index: v.index, bandwidth: v.bandwidth, height: v.height, url: v.url, label: label(v) }));
       const childUrls = parseHlsChildren(text, item.url);
       recordHlsChildren(tabId, childUrls);
+      ensureHeaderRule(childUrls, item.reqHeaders);
       await addItem(tabId, {
         ...item,
         isMaster: true,
@@ -249,7 +344,44 @@ async function handleHlsDetected(tabId, item) {
   }
 }
 
+function onBeforeSendHeadersHandler(d) {
+  if (d.tabId < 0) return;
+  const h = d.requestHeaders || [];
+  let referer = '', origin = '', cookie = '';
+  for (const x of h) {
+    const n = x.name.toLowerCase();
+    if (n === 'referer') referer = x.value || '';
+    else if (n === 'origin') origin = x.value || '';
+    else if (n === 'cookie') cookie = x.value || '';
+  }
+  if (!referer && !origin && !cookie) return;
+  if (reqHeadersByReqId.size > 500) {
+    const first = reqHeadersByReqId.keys().next().value;
+    if (first) reqHeadersByReqId.delete(first);
+  }
+  reqHeadersByReqId.set(d.requestId, { referer, origin, cookie });
+}
+
+try {
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    onBeforeSendHeadersHandler,
+    { urls: ['<all_urls>'] },
+    ['requestHeaders', 'extraHeaders']
+  );
+} catch {
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    onBeforeSendHeadersHandler,
+    { urls: ['<all_urls>'] },
+    ['requestHeaders']
+  );
+}
+
+chrome.webRequest.onCompleted.addListener(d => reqHeadersByReqId.delete(d.requestId), { urls: ['<all_urls>'] });
+chrome.webRequest.onErrorOccurred.addListener(d => reqHeadersByReqId.delete(d.requestId), { urls: ['<all_urls>'] });
+
 chrome.webRequest.onHeadersReceived.addListener(d => {
+  const captured = reqHeadersByReqId.get(d.requestId);
+  reqHeadersByReqId.delete(d.requestId);
   const h = d.responseHeaders || [];
   const get = n => (h.find(x => x.name.toLowerCase() === n) || {}).value || '';
   const mime = get('content-type'), rawSize = parseInt(get('content-length') || '0', 10);
@@ -257,8 +389,16 @@ chrome.webRequest.onHeadersReceived.addListener(d => {
   if (/\.(ts|m4s)(\?|$)/i.test(d.url)) return;
   const kind = kindOf(d.url, mime);
   if (kind === 'file' && rawSize && rawSize < 100 * 1024) return;
+
+  const init = d.initiator && /^https?:\/\//.test(d.initiator) ? d.initiator : '';
+  const referer = captured?.referer || (init ? init + '/' : '');
+  const origin = captured?.origin || '';
+  if (captured?.cookie) rememberCookie(d.url, captured.cookie);
+  const reqHeaders = (referer || origin) ? { referer, origin } : null;
+
   // HLS / DASH 的 Content-Length 只是純文字清單大小(幾 KB),不能當影片大小
-  const item = { url: d.url, kind, mime, size: kind === 'file' ? rawSize : 0, frameId: d.frameId, time: Date.now() };
+  const item = { url: d.url, kind, mime, size: kind === 'file' ? rawSize : 0, frameId: d.frameId, reqHeaders, time: Date.now() };
+  if (reqHeaders) ensureHeaderRule([d.url], reqHeaders);
   if (kind === 'hls') {
     handleHlsDetected(d.tabId, item);
   } else {
@@ -518,10 +658,17 @@ function runNative(jobId, job, S, base) {
       const e = chrome.runtime.lastError;
       reject(Object.assign(new Error(e ? e.message : 'native host 已中斷'), { unavailable: !got }));
     });
+    const referer = job.reqHeaders?.referer || job.referer || '';
+    const origin = job.reqHeaders?.origin || '';
+    const cookie = lookupCookie(job.url) || lookupCookie(job.variant?.url);
+    const headers = { 'User-Agent': navigator.userAgent };
+    if (referer) headers.Referer = referer;
+    if (origin) headers.Origin = origin;
+    if (cookie) headers.Cookie = cookie;
     port.postMessage({
       cmd: 'download', url: job.url, kind: job.kind, format: job.format, name: base, folder: S.folder,
       variant: job.variant ? job.variant.index : null,
-      headers: { Referer: job.referer || '', 'User-Agent': navigator.userAgent }
+      headers
     });
   });
 }
@@ -529,6 +676,7 @@ function runNative(jobId, job, S, base) {
 // ---------- 下載主流程 ----------
 async function executeJob(jobId, job, S, base) {
   try {
+    const effectiveHeaders = job.reqHeaders || (job.referer ? { referer: job.referer, origin: '' } : null);
     const needNative = job.format !== 'mp4';
     if (S.preferNative || needNative) {
       try {
@@ -554,6 +702,7 @@ async function executeJob(jobId, job, S, base) {
     }
 
     if (job.kind === 'file') {
+      await ensureHeaderRule([job.url], effectiveHeaders);
       const ext = job.url.match(/\.(mp4|webm|m4v|mov|mkv)(\?|#|$)/i)?.[1] || 'mp4';
       const folder = cleanFolder(S.folder);
       const filename = (folder ? folder + '/' : '') + `${base}.${ext}`;
@@ -567,14 +716,22 @@ async function executeJob(jobId, job, S, base) {
       return;
     }
 
-    // HLS / DASH 純 JS 模式:交由隱藏的 offscreen document 執行
+    // HLS / DASH 純 JS 模式:先確保請求標頭規則生效,再交由隱藏的 offscreen document 執行
+    await ensureHeaderRule([job.url, job.variant?.url].filter(Boolean), effectiveHeaders);
     await ensureOffscreen();
     offscreenActiveJobs.add(jobId);
     activeControllers.set(jobId, {
       cancel: () => chrome.runtime.sendMessage({ target: 'offscreen', type: 'cancel-job', jobId }).catch(() => {})
     });
     await updateJob(jobId, { mode: 'js', statusText: '解析串流中…' });
-    chrome.runtime.sendMessage({ target: 'offscreen', type: 'run-job', jobId, job, settings: S, base }).catch(async err => {
+    chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'run-job',
+      jobId,
+      job: { ...job, reqHeaders: effectiveHeaders },
+      settings: S,
+      base
+    }).catch(async err => {
       offscreenActiveJobs.delete(jobId);
       activeControllers.delete(jobId);
       await updateJob(jobId, { status: 'error', statusText: '失敗: ' + (err?.message || 'offscreen 無法啟動') });
@@ -594,12 +751,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // content script 回報偵測到的影片
   if (msg.type === 'found' && sender.tab) {
     const kind = kindOf(msg.url, '');
+    const ref = sender.url || sender.tab.url || '';
+    const reqHeaders = ref && /^https?:\/\//.test(ref) ? { referer: ref, origin: '' } : null;
     const item = {
       url: msg.url,
       kind,
       mime: '',
       size: 0,
       frameId: sender.frameId ?? 0,
+      reqHeaders,
       thumb: msg.thumb || '',
       thumbFallback: !!msg.thumbFallback,
       duration: msg.duration || 0,
@@ -609,6 +769,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       pageTitle: msg.pageTitle || '',
       time: Date.now()
     };
+    if (reqHeaders) ensureHeaderRule([msg.url], reqHeaders);
     if (kind === 'hls') handleHlsDetected(sender.tab.id, item);
     else addItem(sender.tab.id, item);
     return;
@@ -835,11 +996,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  if (msg.type === 'ensure-headers') {
+    ensureHeaderRule(msg.urls, msg.reqHeaders)
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
   if (msg.type === 'get-variants') {
     (async () => {
       try {
+        await ensureHeaderRule([msg.url], msg.reqHeaders);
         if (msg.kind === 'hls') {
           const variants = await listVariants(msg.url, 'hls');
+          if (variants.length) ensureHeaderRule(variants.map(v => v.url), msg.reqHeaders);
           sendResponse({ ok: true, variants });
         } else if (msg.kind === 'dash') {
           await ensureOffscreen();

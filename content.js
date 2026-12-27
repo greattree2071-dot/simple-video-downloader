@@ -597,13 +597,14 @@ function showConfirmModal({ candidates, meta, settings, tabTitle, tabUrl }) {
       target: 'background',
       type: 'get-variants',
       url: selected.url,
-      kind: selected.kind
+      kind: selected.kind,
+      reqHeaders: selected.reqHeaders || (tabUrl ? { referer: tabUrl, origin: '' } : null)
     }).catch(e => ({ ok: false, error: e?.message || '載入失敗' }));
     if (seq !== loadSeq) return;
     qSelect.textContent = '';
     if (!res?.ok) {
-      qSelect.append(new Option(res?.error || '無法載入畫質', ''));
-      dlBtn.disabled = true;
+      qSelect.append(new Option('預設', ''));
+      qSelect.title = res?.error || '無法載入畫質清單，仍可直接嘗試下載';
       return;
     }
     variants = res.variants || [];
@@ -633,6 +634,7 @@ function showConfirmModal({ candidates, meta, settings, tabTitle, tabUrl }) {
       title: meta?.title || selected.title || tabTitle || document.title,
       host,
       referer: tabUrl || location.href,
+      reqHeaders: selected.reqHeaders || null,
       thumb: meta?.thumb || selected.thumb || '',
       format: fSelect.value,
       variant: v ? { index: v.index, url: v.url, id: v.id } : null

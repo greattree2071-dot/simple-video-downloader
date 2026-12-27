@@ -371,7 +371,6 @@ function renderDownloads(jobs) {
       v.muted = true;
       v.playsInline = true;
       v.preload = 'metadata';
-      v.src = url;
       v.onloadedmetadata = () => {
         setBadges(v.videoHeight, v.duration);
         refreshMetaText();
@@ -390,8 +389,13 @@ function renderDownloads(jobs) {
       };
       thumbBox.insertBefore(v, kindBadge);
       mediaEl = v;
+      const reqHeaders = state.reqHeaders || (tab.url ? { referer: tab.url, origin: '' } : null);
+      chrome.runtime.sendMessage({ target: 'background', type: 'ensure-headers', urls: [url], reqHeaders })
+        .catch(() => {})
+        .finally(() => { if (mediaEl === v) v.src = url; });
     }
 
+    state.reqHeaders = it.reqHeaders || null;
     setBadges(it.height, it.duration);
     if (it.kind === 'file' && (!it.thumb || it.thumbFallback)) {
       showDirectVideoPreview(it.url);
@@ -429,10 +433,24 @@ function renderDownloads(jobs) {
         applyVariants(it.variants);
       } else {
         q.append(new Option('載入畫質…', ''));
-        listVariants(it.url, it.kind).then(applyVariants).catch(e => {
+        const reqHeaders = state.reqHeaders || (tab.url ? { referer: tab.url, origin: '' } : null);
+        chrome.runtime.sendMessage({
+          target: 'background',
+          type: 'get-variants',
+          url: it.url,
+          kind: it.kind,
+          reqHeaders
+        }).then(res => {
+          if (res?.ok) {
+            applyVariants(res.variants || []);
+          } else {
+            q.textContent = '';
+            q.append(new Option('預設', ''));
+            q.title = res?.error || '無法載入畫質清單，仍可直接嘗試下載';
+          }
+        }).catch(() => {
           q.textContent = '';
-          q.append(new Option(e.message, ''));
-          btn.disabled = true;
+          q.append(new Option('預設', ''));
         });
       }
     }
@@ -446,6 +464,7 @@ function renderDownloads(jobs) {
         title: state.title || state.pageTitle || cleanPageTitle(tab.title) || tab.title,
         host,
         referer: tab.url,
+        reqHeaders: state.reqHeaders || null,
         thumb: state.thumb || fallbackThumb || '',
         format: f.value,
         variant: v ? { index: v.index, url: v.url, id: v.id } : null
@@ -460,6 +479,7 @@ function renderDownloads(jobs) {
         setBadges(next.height, next.duration);
         if (next.title) state.title = next.title;
         if (next.pageTitle) state.pageTitle = next.pageTitle;
+        if (next.reqHeaders) state.reqHeaders = next.reqHeaders;
         if (next.kind === 'file' && next.size) state.size = next.size;
         refreshTitle(next);
         if (Array.isArray(next.variants) && next.variants.length && !variants.length) {

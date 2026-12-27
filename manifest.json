@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Simple Video Downloader",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "偵測網頁中的影片 (mp4/webm/HLS/DASH) 並下載(不支援 DRM 內容)",
   "permissions": [
     "webRequest",
@@ -9,7 +9,8 @@
     "tabs",
     "storage",
     "nativeMessaging",
-    "offscreen"
+    "offscreen",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "<all_urls>"
