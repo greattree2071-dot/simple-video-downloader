@@ -8,25 +8,30 @@ const getSettings = () => chrome.storage.sync.get(DEFAULTS);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const abs = (u, b) => new URL(u, b).href;
 const sanitize = s => String(s || 'video').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120) || 'video';
+const cleanFolder = f => String(f || '').split(/[\\/]/).map(s => s.trim()).filter(s => s && s !== '.' && s !== '..').map(sanitize).join('/');
 
 function makeName(tpl, { title, host }) {
   const d = new Date(), p = n => String(n).padStart(2, '0');
   const date = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
   return sanitize(tpl.replace(/\{title\}/g, title || 'video').replace(/\{host\}/g, host || '').replace(/\{date\}/g, date));
 }
-async function fetchText(url) {
-  const r = await fetch(url); if (!r.ok) throw new Error(`${r.status} ${url}`); return r.text();
+async function fetchText(url, signal) {
+  const r = await fetch(url, { signal }); if (!r.ok) throw new Error(`${r.status} ${url}`); return r.text();
 }
-async function fetchBuf(url, tries = 3) {
+async function fetchBuf(url, tries = 3, signal) {
   for (let k = 0; ; k++) {
-    try { const r = await fetch(url); if (!r.ok) throw new Error(r.status + ' ' + url); return await r.arrayBuffer(); }
-    catch (e) { if (k >= tries - 1) throw e; await sleep(500 * (k + 1)); }
+    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+    try { const r = await fetch(url, { signal }); if (!r.ok) throw new Error(r.status + ' ' + url); return await r.arrayBuffer(); }
+    catch (e) { if (signal?.aborted || k >= tries - 1) throw e; await sleep(500 * (k + 1)); }
   }
 }
-async function fetchAll(urls, conc, cb) {
+async function fetchAll(urls, conc, cb, signal) {
   const out = new Array(urls.length); let next = 0, done = 0;
   await Promise.all(Array.from({ length: Math.min(conc, urls.length) }, async () => {
-    while (next < urls.length) { const i = next++; out[i] = await fetchBuf(urls[i]); cb && cb(++done, urls.length); }
+    while (next < urls.length) {
+      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+      const i = next++; out[i] = await fetchBuf(urls[i], 3, signal); cb && cb(++done, urls.length);
+    }
   }));
   return out;
 }

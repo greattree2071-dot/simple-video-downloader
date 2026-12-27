@@ -1,12 +1,29 @@
 importScripts('lib.js');
+
 const VIDEO_EXT = /\.(mp4|webm|m4v|mov|mkv|m3u8|mpd)(\?|#|$)/i;
 const VIDEO_MIME = /^(video\/|application\/(vnd\.apple\.mpegurl|x-mpegurl|dash\+xml))/i;
+const MAX_JOBS = 50;
 
+// ---------- 記憶體內執行狀態 ----------
+const activeControllers = new Map(); // jobId -> { cancel: () => void }
+const cancelledJobs = new Set();     // jobId
+const offscreenActiveJobs = new Set();
+const pendingBlobDownloads = new Map(); // downloadId -> { blobUrl, jobId, timer }
+const directDownloads = new Map();      // downloadId -> jobId
+
+let jobsQueue = Promise.resolve();
+let lastBadgeKey = '';
+let offscreenCreating = null;
+let closeOffscreenTimer = null;
+let directPollTimer = null;
+
+// ---------- 影片偵測 ----------
 function kindOf(url, mime) {
   if (/\.m3u8(\?|#|$)/i.test(url) || /mpegurl/i.test(mime)) return 'hls';
   if (/\.mpd(\?|#|$)/i.test(url) || /dash\+xml/i.test(mime)) return 'dash';
   return 'file';
 }
+
 async function blacklisted(tabId) {
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -15,16 +32,95 @@ async function blacklisted(tabId) {
     return list.some(d => host === d || host.endsWith('.' + d));
   } catch { return false; }
 }
+
+const tabQueues = new Map(); // tabId -> Promise
+
+function mutateTab(tabId, fn) {
+  const prev = tabQueues.get(tabId) || Promise.resolve();
+  const run = async () => {
+    const key = 'tab' + tabId;
+    const data = (await chrome.storage.session.get(key))[key] || [];
+    const changed = await fn(data);
+    if (changed) await chrome.storage.session.set({ [key]: data });
+    return data;
+  };
+  const next = prev.then(run, run);
+  tabQueues.set(tabId, next.catch(() => {}));
+  return next;
+}
+
+function mergeMeta(target, src) {
+  let changed = false;
+  if (src.thumb && (!target.thumb || (target.thumbFallback && !src.thumbFallback))) {
+    target.thumb = src.thumb;
+    target.thumbFallback = !!src.thumbFallback;
+    changed = true;
+  }
+  if (src.duration && !target.duration) { target.duration = src.duration; changed = true; }
+  if (src.width && !target.width) { target.width = src.width; changed = true; }
+  if (src.height && !target.height) { target.height = src.height; changed = true; }
+  if (src.title && !target.title) { target.title = src.title; changed = true; }
+  if (src.size && !target.size) { target.size = src.size; changed = true; }
+  if (typeof src.frameId === 'number' && typeof target.frameId !== 'number') {
+    target.frameId = src.frameId;
+    changed = true;
+  }
+  return changed;
+}
+
+async function queryFrameMeta(tabId, url, frameId) {
+  try {
+    const meta = await chrome.tabs.sendMessage(tabId, { type: 'get-media-meta', url }, { frameId });
+    if (meta && (meta.thumb || meta.duration || meta.height)) return meta;
+  } catch {}
+  if (frameId !== 0) {
+    try {
+      const topMeta = await chrome.tabs.sendMessage(tabId, { type: 'get-media-meta', url }, { frameId: 0 });
+      if (topMeta && (topMeta.thumb || topMeta.duration || topMeta.height)) return topMeta;
+    } catch {}
+  }
+  return null;
+}
+
+async function enrichItemMeta(tabId, url, frameId, allowRetry = true) {
+  const meta = await queryFrameMeta(tabId, url, typeof frameId === 'number' ? frameId : 0);
+  if (meta) {
+    await mutateTab(tabId, data => {
+      const it = data.find(d => d.url === url);
+      return it ? mergeMeta(it, meta) : false;
+    });
+  }
+  if (allowRetry && (!meta || !meta.thumb || meta.thumbFallback)) {
+    setTimeout(() => { enrichItemMeta(tabId, url, frameId, false); }, 1800);
+  }
+}
+
 async function addItem(tabId, item) {
   if (tabId < 0 || await blacklisted(tabId)) return;
-  const key = 'tab' + tabId;
-  const data = (await chrome.storage.session.get(key))[key] || [];
-  if (data.some(d => d.url === item.url)) return;
-  data.push(item);
-  await chrome.storage.session.set({ [key]: data });
-  chrome.action.setBadgeText({ tabId, text: String(data.length) });
-  chrome.action.setBadgeBackgroundColor({ tabId, color: '#d33' });
+  let isNew = false;
+  let needEnrich = false;
+  const data = await mutateTab(tabId, list => {
+    const existing = list.find(d => d.url === item.url);
+    if (existing) {
+      return mergeMeta(existing, item);
+    }
+    list.push(item);
+    isNew = true;
+    needEnrich = !item.thumb || !!item.thumbFallback;
+    return true;
+  });
+  if (isNew) {
+    const jobs = (await chrome.storage.session.get('downloads')).downloads || [];
+    if (!jobs.some(j => j.status === 'running')) {
+      chrome.action.setBadgeText({ tabId, text: String(data.length) }).catch(() => {});
+      chrome.action.setBadgeBackgroundColor({ tabId, color: '#d33' }).catch(() => {});
+    }
+    if (needEnrich) {
+      enrichItemMeta(tabId, item.url, item.frameId, true);
+    }
+  }
 }
+
 chrome.webRequest.onHeadersReceived.addListener(d => {
   const h = d.responseHeaders || [];
   const get = n => (h.find(x => x.name.toLowerCase() === n) || {}).value || '';
@@ -33,17 +129,485 @@ chrome.webRequest.onHeadersReceived.addListener(d => {
   if (/\.(ts|m4s)(\?|$)/i.test(d.url)) return;
   const kind = kindOf(d.url, mime);
   if (kind === 'file' && size && size < 100 * 1024) return;
-  addItem(d.tabId, { url: d.url, kind, mime, size, time: Date.now() });
+  addItem(d.tabId, { url: d.url, kind, mime, size, frameId: d.frameId, time: Date.now() });
 }, { urls: ['<all_urls>'] }, ['responseHeaders']);
 
-chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (msg.type === 'found' && sender.tab)
-    addItem(sender.tab.id, { url: msg.url, kind: kindOf(msg.url, ''), mime: '', size: 0, time: Date.now() });
-});
-chrome.tabs.onUpdated.addListener((tabId, info) => {
+chrome.tabs.onUpdated.addListener(async (tabId, info) => {
   if (info.status === 'loading' && info.url) {
-    chrome.storage.session.remove('tab' + tabId);
-    chrome.action.setBadgeText({ tabId, text: '' });
+    tabQueues.delete(tabId);
+    await chrome.storage.session.remove('tab' + tabId);
+    const jobs = (await chrome.storage.session.get('downloads')).downloads || [];
+    if (!jobs.some(j => j.status === 'running')) {
+      chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+    }
   }
 });
-chrome.tabs.onRemoved.addListener(tabId => chrome.storage.session.remove('tab' + tabId));
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  tabQueues.delete(tabId);
+  chrome.storage.session.remove('tab' + tabId);
+});
+
+// ---------- 下載任務狀態與 Icon Badge ----------
+function mutateJobs(fn) {
+  const run = async () => {
+    const data = await chrome.storage.session.get('downloads');
+    const jobs = Array.isArray(data.downloads) ? data.downloads : [];
+    const res = await fn(jobs);
+    if (jobs.length > MAX_JOBS) jobs.length = MAX_JOBS;
+    await chrome.storage.session.set({ downloads: jobs });
+    await refreshBadges(jobs);
+    return res;
+  };
+  const next = jobsQueue.then(run, run);
+  jobsQueue = next.catch(() => {});
+  return next;
+}
+
+function updateJob(id, patch) {
+  return mutateJobs(jobs => {
+    const j = jobs.find(x => x.id === id);
+    if (!j) return;
+    if (typeof patch === 'function') patch(j);
+    else Object.assign(j, patch);
+  });
+}
+
+function appendLog(id, text) {
+  return updateJob(id, j => {
+    j.logs = j.logs || [];
+    j.logs.push(text);
+  });
+}
+
+async function refreshBadges(jobs) {
+  const active = jobs.filter(j => j.status === 'running');
+  if (active.length > 0) {
+    const badgeText = active.length === 1
+      ? (active[0].percent > 0 ? `${Math.min(99, Math.round(active[0].percent))}%` : '↓1')
+      : `↓${active.length}`;
+    const title = active.length === 1
+      ? `Video Downloader — 下載中: ${active[0].base} (${Math.round(active[0].percent)}%)`
+      : `Video Downloader — 下載中 ${active.length} 個任務`;
+    const key = 'active:' + badgeText;
+    if (key === lastBadgeKey) return;
+    lastBadgeKey = key;
+    chrome.action.setBadgeText({ text: badgeText }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#1a73e8' }).catch(() => {});
+    chrome.action.setTitle({ title }).catch(() => {});
+    const tabs = await chrome.tabs.query({});
+    for (const t of tabs) {
+      chrome.action.setBadgeText({ tabId: t.id, text: badgeText }).catch(() => {});
+      chrome.action.setBadgeBackgroundColor({ tabId: t.id, color: '#1a73e8' }).catch(() => {});
+    }
+  } else if (lastBadgeKey !== 'idle') {
+    lastBadgeKey = 'idle';
+    chrome.action.setBadgeText({ text: '' }).catch(() => {});
+    chrome.action.setTitle({ title: 'Video Downloader' }).catch(() => {});
+    const allSession = await chrome.storage.session.get(null);
+    const tabs = await chrome.tabs.query({});
+    for (const t of tabs) {
+      const items = allSession['tab' + t.id] || [];
+      chrome.action.setBadgeText({ tabId: t.id, text: items.length ? String(items.length) : '' }).catch(() => {});
+      if (items.length) {
+        chrome.action.setBadgeBackgroundColor({ tabId: t.id, color: '#d33' }).catch(() => {});
+      }
+    }
+  }
+}
+
+// ---------- Offscreen Document 管理 ----------
+async function hasOffscreen() {
+  if (chrome.runtime.getContexts) {
+    const ctx = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [chrome.runtime.getURL('offscreen.html')]
+    });
+    return ctx.length > 0;
+  }
+  return false;
+}
+
+async function ensureOffscreen() {
+  if (closeOffscreenTimer) {
+    clearTimeout(closeOffscreenTimer);
+    closeOffscreenTimer = null;
+  }
+  if (await hasOffscreen()) return;
+  if (!offscreenCreating) {
+    offscreenCreating = chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['BLOBS', 'DOM_PARSER'],
+      justification: '在背景執行 HLS/DASH 分段下載、解析與 Blob 合併,避免跳出新分頁'
+    }).catch(e => {
+      if (!String(e?.message || e).includes('Only a single offscreen document')) throw e;
+    }).finally(() => { offscreenCreating = null; });
+  }
+  await offscreenCreating;
+}
+
+function scheduleCloseOffscreen() {
+  if (offscreenActiveJobs.size > 0 || pendingBlobDownloads.size > 0) return;
+  if (closeOffscreenTimer) clearTimeout(closeOffscreenTimer);
+  closeOffscreenTimer = setTimeout(async () => {
+    closeOffscreenTimer = null;
+    if (offscreenActiveJobs.size > 0 || pendingBlobDownloads.size > 0) return;
+    if (await hasOffscreen()) {
+      chrome.offscreen.closeDocument().catch(() => {});
+    }
+  }, 2000);
+}
+
+function finishBlobDownload(dlId) {
+  const entry = pendingBlobDownloads.get(dlId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  pendingBlobDownloads.delete(dlId);
+  chrome.runtime.sendMessage({ target: 'offscreen', type: 'revoke-blob', blobUrl: entry.blobUrl }).catch(() => {});
+  scheduleCloseOffscreen();
+}
+
+// ---------- 瀏覽器直接下載進度追蹤 ----------
+const fmtMB = n => (n / 1048576).toFixed(1) + ' MB';
+
+function ensureDirectPoller() {
+  if (directPollTimer || directDownloads.size === 0) return;
+  directPollTimer = setInterval(async () => {
+    if (directDownloads.size === 0) {
+      clearInterval(directPollTimer);
+      directPollTimer = null;
+      return;
+    }
+    for (const [dlId, jobId] of directDownloads.entries()) {
+      const [item] = await chrome.downloads.search({ id: dlId });
+      if (!item) continue;
+      if (item.state === 'complete' || item.state === 'interrupted') {
+        directDownloads.delete(dlId);
+        activeControllers.delete(jobId);
+        if (item.state === 'complete') {
+          updateJob(jobId, { status: 'done', percent: 100, statusText: '完成' });
+        } else if (cancelledJobs.has(jobId) || item.error === 'USER_CANCELED') {
+          cancelledJobs.delete(jobId);
+          updateJob(jobId, { status: 'cancelled', statusText: '已取消' });
+        } else {
+          updateJob(jobId, { status: 'error', statusText: '失敗: ' + (item.error || '下載中斷') });
+        }
+        continue;
+      }
+      if (item.totalBytes > 0) {
+        const pct = Math.min(99.9, (item.bytesReceived / item.totalBytes) * 100);
+        updateJob(jobId, {
+          percent: pct,
+          statusText: `瀏覽器下載中 ${fmtMB(item.bytesReceived)} / ${fmtMB(item.totalBytes)}`
+        });
+      } else if (item.bytesReceived > 0) {
+        updateJob(jobId, { statusText: `瀏覽器下載中 ${fmtMB(item.bytesReceived)}` });
+      }
+    }
+  }, 500);
+}
+
+chrome.downloads.onChanged.addListener(delta => {
+  const st = delta.state?.current;
+  if (st === 'complete' || st === 'interrupted') {
+    if (pendingBlobDownloads.has(delta.id)) {
+      finishBlobDownload(delta.id);
+    }
+    if (directDownloads.has(delta.id)) {
+      const jobId = directDownloads.get(delta.id);
+      directDownloads.delete(delta.id);
+      activeControllers.delete(jobId);
+      if (st === 'complete') {
+        updateJob(jobId, { status: 'done', percent: 100, statusText: '完成' });
+      } else if (cancelledJobs.has(jobId) || delta.error?.current === 'USER_CANCELED') {
+        cancelledJobs.delete(jobId);
+        updateJob(jobId, { status: 'cancelled', statusText: '已取消' });
+      } else {
+        updateJob(jobId, { status: 'error', statusText: '失敗: ' + (delta.error?.current || '下載中斷') });
+      }
+    }
+  }
+});
+
+// ---------- Native Host 下載 ----------
+function runNative(jobId, job, S, base) {
+  return new Promise((resolve, reject) => {
+    let port;
+    try {
+      port = chrome.runtime.connectNative(S.host);
+    } catch (e) {
+      return reject(Object.assign(new Error(e.message || '無法連線 native host'), { unavailable: true }));
+    }
+    let got = false, settled = false, lastProg = 0;
+    activeControllers.set(jobId, {
+      cancel: () => {
+        try { port.postMessage({ cmd: 'cancel' }); } catch {}
+        try { port.disconnect(); } catch {}
+      }
+    });
+    port.onMessage.addListener(m => {
+      got = true;
+      if (m.type === 'progress') {
+        const now = Date.now();
+        if (now - lastProg >= 150 || m.percent >= 99) {
+          lastProg = now;
+          updateJob(jobId, {
+            mode: 'native',
+            percent: m.percent,
+            statusText: `ffmpeg 處理中 ${m.percent.toFixed(1)}%`
+          });
+        }
+      } else if (m.type === 'done') {
+        settled = true;
+        activeControllers.delete(jobId);
+        port.disconnect();
+        resolve(m.path);
+      } else if (m.type === 'error') {
+        settled = true;
+        activeControllers.delete(jobId);
+        port.disconnect();
+        reject(new Error(m.message));
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      if (settled) return;
+      settled = true;
+      activeControllers.delete(jobId);
+      if (cancelledJobs.has(jobId)) {
+        return reject(Object.assign(new Error('已取消'), { cancelled: true }));
+      }
+      const e = chrome.runtime.lastError;
+      reject(Object.assign(new Error(e ? e.message : 'native host 已中斷'), { unavailable: !got }));
+    });
+    port.postMessage({
+      cmd: 'download', url: job.url, kind: job.kind, format: job.format, name: base, folder: S.folder,
+      variant: job.variant ? job.variant.index : null,
+      headers: { Referer: job.referer || '', 'User-Agent': navigator.userAgent }
+    });
+  });
+}
+
+// ---------- 下載主流程 ----------
+async function executeJob(jobId, job, S, base) {
+  try {
+    const needNative = job.format !== 'mp4';
+    if (S.preferNative || needNative) {
+      try {
+        const path = await runNative(jobId, job, S, base);
+        await updateJob(jobId, { status: 'done', percent: 100, path, statusText: '完成: ' + path });
+        return;
+      } catch (e) {
+        if (e.cancelled || cancelledJobs.has(jobId)) {
+          cancelledJobs.delete(jobId);
+          await updateJob(jobId, { status: 'cancelled', statusText: '已取消' });
+          return;
+        }
+        if (!e.unavailable) throw e;
+        if (needNative) throw new Error('此格式需要 native host: ' + e.message);
+        await appendLog(jobId, 'Native host 不可用,改用純 JS 模式 (' + e.message + ')');
+      }
+    }
+
+    if (cancelledJobs.has(jobId)) {
+      cancelledJobs.delete(jobId);
+      await updateJob(jobId, { status: 'cancelled', statusText: '已取消' });
+      return;
+    }
+
+    if (job.kind === 'file') {
+      const ext = job.url.match(/\.(mp4|webm|m4v|mov|mkv)(\?|#|$)/i)?.[1] || 'mp4';
+      const folder = cleanFolder(S.folder);
+      const filename = (folder ? folder + '/' : '') + `${base}.${ext}`;
+      const dlId = await chrome.downloads.download({ url: job.url, filename });
+      directDownloads.set(dlId, jobId);
+      activeControllers.set(jobId, {
+        cancel: () => chrome.downloads.cancel(dlId).catch(() => {})
+      });
+      await updateJob(jobId, { mode: 'browser', chromeDownloadId: dlId, statusText: '瀏覽器下載中…' });
+      ensureDirectPoller();
+      return;
+    }
+
+    // HLS / DASH 純 JS 模式:交由隱藏的 offscreen document 執行
+    await ensureOffscreen();
+    offscreenActiveJobs.add(jobId);
+    activeControllers.set(jobId, {
+      cancel: () => chrome.runtime.sendMessage({ target: 'offscreen', type: 'cancel-job', jobId }).catch(() => {})
+    });
+    await updateJob(jobId, { mode: 'js', statusText: '解析串流中…' });
+    chrome.runtime.sendMessage({ target: 'offscreen', type: 'run-job', jobId, job, settings: S, base }).catch(async err => {
+      offscreenActiveJobs.delete(jobId);
+      activeControllers.delete(jobId);
+      await updateJob(jobId, { status: 'error', statusText: '失敗: ' + (err?.message || 'offscreen 無法啟動') });
+      scheduleCloseOffscreen();
+    });
+  } catch (e) {
+    activeControllers.delete(jobId);
+    cancelledJobs.delete(jobId);
+    await updateJob(jobId, { status: 'error', statusText: '失敗: ' + (e?.message || String(e)) });
+  }
+}
+
+// ---------- 訊息路由 ----------
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg) return;
+
+  // content script 回報偵測到的影片
+  if (msg.type === 'found' && sender.tab) {
+    addItem(sender.tab.id, {
+      url: msg.url,
+      kind: kindOf(msg.url, ''),
+      mime: '',
+      size: 0,
+      frameId: sender.frameId ?? 0,
+      thumb: msg.thumb || '',
+      thumbFallback: !!msg.thumbFallback,
+      duration: msg.duration || 0,
+      width: msg.width || 0,
+      height: msg.height || 0,
+      title: msg.title || '',
+      time: Date.now()
+    });
+    return;
+  }
+
+  if (msg.target !== 'background') return;
+
+  if (msg.type === 'offscreen-ping') {
+    return;
+  }
+
+  if (msg.type === 'refresh-thumbs' && typeof msg.tabId === 'number') {
+    (async () => {
+      const key = 'tab' + msg.tabId;
+      const list = (await chrome.storage.session.get(key))[key] || [];
+      for (const it of list) {
+        if (!it.thumb || it.thumbFallback) {
+          enrichItemMeta(msg.tabId, it.url, it.frameId, false);
+        }
+      }
+    })();
+    return;
+  }
+
+  if (msg.type === 'start-download') {
+    (async () => {
+      const S = await getSettings();
+      const job = msg.job;
+      const base = makeName(S.filename, job);
+      const id = 'job_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+      const record = {
+        id,
+        base,
+        kind: job.kind,
+        format: job.format,
+        thumb: job.thumb || '',
+        mode: S.preferNative || job.format !== 'mp4' ? 'native' : 'js',
+        status: 'running',
+        percent: 0,
+        statusText: '準備中…',
+        logs: [],
+        path: null,
+        chromeDownloadId: null,
+        time: Date.now()
+      };
+      await mutateJobs(jobs => { jobs.unshift(record); });
+      executeJob(id, job, S, base);
+      sendResponse({ ok: true, id });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'cancel-download') {
+    const { jobId } = msg;
+    cancelledJobs.add(jobId);
+    const ctrl = activeControllers.get(jobId);
+    if (ctrl) ctrl.cancel();
+    else updateJob(jobId, { status: 'cancelled', statusText: '已取消' });
+    return;
+  }
+
+  if (msg.type === 'remove-download') {
+    mutateJobs(jobs => {
+      const idx = jobs.findIndex(j => j.id === msg.jobId && j.status !== 'running');
+      if (idx >= 0) jobs.splice(idx, 1);
+    });
+    return;
+  }
+
+  if (msg.type === 'clear-downloads') {
+    mutateJobs(jobs => {
+      for (let i = jobs.length - 1; i >= 0; i--) {
+        if (jobs[i].status !== 'running') jobs.splice(i, 1);
+      }
+    });
+    return;
+  }
+
+  if (msg.type === 'reveal-download' && msg.downloadId) {
+    chrome.downloads.show(msg.downloadId);
+    return;
+  }
+
+  // Offscreen 回報事件
+  if (msg.type === 'job-progress') {
+    updateJob(msg.jobId, j => {
+      if (j.status === 'running') {
+        j.percent = msg.percent;
+        j.statusText = msg.statusText;
+      }
+    });
+    return;
+  }
+
+  if (msg.type === 'job-log') {
+    appendLog(msg.jobId, msg.text);
+    return;
+  }
+
+  if (msg.type === 'job-save-blob') {
+    (async () => {
+      try {
+        const dlId = await chrome.downloads.download({ url: msg.blobUrl, filename: msg.filename });
+        const timer = setTimeout(() => finishBlobDownload(dlId), 120000);
+        pendingBlobDownloads.set(dlId, { blobUrl: msg.blobUrl, jobId: msg.jobId, timer });
+        await updateJob(msg.jobId, { chromeDownloadId: dlId });
+        const [item] = await chrome.downloads.search({ id: dlId });
+        if (item && (item.state === 'complete' || item.state === 'interrupted')) {
+          finishBlobDownload(dlId);
+        }
+        sendResponse({ ok: true, downloadId: dlId });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'job-done') {
+    offscreenActiveJobs.delete(msg.jobId);
+    activeControllers.delete(msg.jobId);
+    cancelledJobs.delete(msg.jobId);
+    updateJob(msg.jobId, { status: 'done', percent: 100, statusText: msg.statusText || '完成' });
+    scheduleCloseOffscreen();
+    return;
+  }
+
+  if (msg.type === 'job-cancelled') {
+    offscreenActiveJobs.delete(msg.jobId);
+    activeControllers.delete(msg.jobId);
+    cancelledJobs.delete(msg.jobId);
+    updateJob(msg.jobId, { status: 'cancelled', statusText: '已取消' });
+    scheduleCloseOffscreen();
+    return;
+  }
+
+  if (msg.type === 'job-error') {
+    offscreenActiveJobs.delete(msg.jobId);
+    activeControllers.delete(msg.jobId);
+    cancelledJobs.delete(msg.jobId);
+    updateJob(msg.jobId, { status: 'error', statusText: '失敗: ' + (msg.message || '未知錯誤') });
+    scheduleCloseOffscreen();
+    return;
+  }
+});
