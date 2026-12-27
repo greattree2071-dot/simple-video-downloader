@@ -19,13 +19,13 @@ function sendBg(payload) {
   return chrome.runtime.sendMessage({ target: 'background', ...payload }).catch(() => null);
 }
 
-async function saveBlob(jobId, blob, name, S) {
-  const folder = cleanFolder(S.folder);
+async function saveBlob(jobId, blob, name, S, job) {
+  const folder = resolveFolder(S.folder, job);
   const filename = (folder ? folder + '/' : '') + name;
   const blobUrl = URL.createObjectURL(blob);
   blobUrls.add(blobUrl);
   updateKeepalive();
-  const res = await sendBg({ type: 'job-save-blob', jobId, blobUrl, filename });
+  const res = await sendBg({ type: 'job-save-blob', jobId, blobUrl, filename, saveAs: !!S.saveAs });
   if (!res || !res.ok) {
     URL.revokeObjectURL(blobUrl);
     blobUrls.delete(blobUrl);
@@ -113,7 +113,7 @@ async function jsHls(jobId, job, S, base, signal, reportProgress, log) {
       : bufs[i]);
   }
   const ext = map ? 'mp4' : 'ts';
-  await saveBlob(jobId, new Blob(parts, { type: map ? 'video/mp4' : 'video/mp2t' }), `${base}.${ext}`, S);
+  await saveBlob(jobId, new Blob(parts, { type: map ? 'video/mp4' : 'video/mp2t' }), `${base}.${ext}`, S, job);
   return `完成: ${base}.${ext}` + (ext === 'ts' ? ' (可用 ffmpeg -c copy 轉 mp4)' : '');
 }
 
@@ -131,7 +131,7 @@ async function jsDash(jobId, job, S, base, signal, reportProgress, log) {
       (done, total) => reportProgress(startPct + (done / total) * spanPct, `下載${label} ${done}/${total}`),
       signal
     );
-    await saveBlob(jobId, new Blob(bufs, { type: 'video/mp4' }), name, S);
+    await saveBlob(jobId, new Blob(bufs, { type: 'video/mp4' }), name, S, job);
   };
   if (v && a) {
     await dl(v, `${base}.video.mp4`, '視訊', 0, 75);

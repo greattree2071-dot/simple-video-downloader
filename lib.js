@@ -1,7 +1,7 @@
 // 共用函式庫:設定、檔名範本、HLS / DASH 解析
 const DEFAULTS = {
-  filename: '{title}_{date}', folder: 'VideoDownloader', concurrency: 6,
-  preferNative: true, quality: 'highest', format: 'mp4', blacklist: '',
+  filename: '{title}_{date}', folder: 'VideoDownloader', saveAs: false, nativePath: '',
+  concurrency: 6, preferNative: true, quality: 'highest', format: 'mp4', blacklist: '',
   host: 'com.simple.videodownloader'
 };
 const getSettings = () => chrome.storage.sync.get(DEFAULTS);
@@ -10,10 +10,29 @@ const abs = (u, b) => new URL(u, b).href;
 const sanitize = s => String(s || 'video').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120) || 'video';
 const cleanFolder = f => String(f || '').split(/[\\/]/).map(s => s.trim()).filter(s => s && s !== '.' && s !== '..').map(sanitize).join('/');
 
-function makeName(tpl, { title, host }) {
+function dateStamp(dateOnly = false) {
   const d = new Date(), p = n => String(n).padStart(2, '0');
-  const date = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-  return sanitize(tpl.replace(/\{title\}/g, title || 'video').replace(/\{host\}/g, host || '').replace(/\{date\}/g, date));
+  const day = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
+  return dateOnly ? day : `${day}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function makeName(tpl, { title, host }) {
+  return sanitize(String(tpl || '{title}_{date}')
+    .replace(/\{title\}/g, title || 'video')
+    .replace(/\{host\}/g, host || '')
+    .replace(/\{date\}/g, dateStamp(false)));
+}
+function resolveFolder(tpl, ctx = {}) {
+  const raw = String(tpl || '')
+    .replace(/\{host\}/g, sanitize(ctx.host || 'unknown'))
+    .replace(/\{date\}/g, dateStamp(true));
+  return cleanFolder(raw);
+}
+function resolveNativePath(tpl, ctx = {}) {
+  const s = String(tpl || '').trim();
+  if (!s) return '';
+  return s
+    .replace(/\{host\}/g, sanitize(ctx.host || 'unknown'))
+    .replace(/\{date\}/g, dateStamp(true));
 }
 async function fetchText(url, signal) {
   const r = await fetch(url, { signal, credentials: 'include' }); if (!r.ok) throw new Error(`${r.status} ${url}`); return r.text();

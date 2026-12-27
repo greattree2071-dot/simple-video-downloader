@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Native Messaging host:以 ffmpeg 下載 / 合併 HLS、DASH 與一般影片。"""
-import sys, struct, json, subprocess, shutil, os, re, threading
+import sys, struct, json, subprocess, shutil, os, re, threading, platform
 
 proc = None
 lock = threading.Lock()
@@ -32,6 +32,76 @@ def ffmpeg_version(ff):
     except Exception:
         return None
 
+def resolve_save_dir(m):
+    save_dir = (m.get('save_dir') or '').strip()
+    if save_dir:
+        if '\x00' in save_dir:
+            raise ValueError('下載路徑格式不合法')
+        return os.path.abspath(os.path.expandvars(os.path.expanduser(save_dir)))
+    root = os.path.realpath(os.path.join(os.path.expanduser('~'), 'Downloads'))
+    folder = os.path.realpath(os.path.join(root, m.get('folder') or ''))
+    if os.path.commonpath([root, folder]) != root:
+        raise ValueError('相對子資料夾必須位於 ~/Downloads 之下')
+    return folder
+
+def pick_folder(initial=''):
+    system = platform.system()
+    try:
+        if system == 'Darwin':
+            r = subprocess.run(
+                ['osascript', '-e', 'POSIX path of (choose folder with prompt "選擇影片下載資料夾")'],
+                capture_output=True, text=True
+            )
+            return r.stdout.strip().rstrip('/') if r.returncode == 0 else None
+        if system == 'Windows':
+            ps = (
+                'Add-Type -AssemblyName System.Windows.Forms; '
+                '$f = New-Object System.Windows.Forms.FolderBrowserDialog; '
+                '$f.Description = "選擇影片下載資料夾"; '
+                '$f.ShowNewFolderButton = $true; '
+                'if ($f.ShowDialog() -eq "OK") { [Console]::Out.Write($f.SelectedPath) }'
+            )
+            r = subprocess.run(['powershell', '-NoProfile', '-STA', '-Command', ps], capture_output=True, text=True)
+            if r.returncode == 0:
+                return r.stdout.strip() or None
+        else:
+            if shutil.which('zenity'):
+                r = subprocess.run(['zenity', '--file-selection', '--directory', '--title=選擇影片下載資料夾'], capture_output=True, text=True)
+                return r.stdout.strip() if r.returncode == 0 else None
+            if shutil.which('kdialog'):
+                r = subprocess.run(['kdialog', '--getexistingdirectory', os.path.expanduser('~')], capture_output=True, text=True)
+                return r.stdout.strip() if r.returncode == 0 else None
+        # 後備:tkinter 內建資料夾選擇器
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes('-topmost', True)
+        p = filedialog.askdirectory(title='選擇影片下載資料夾', initialdir=initial or os.path.expanduser('~'))
+        root.destroy()
+        return p or None
+    except Exception as e:
+        raise RuntimeError(f'無法開啟資料夾選擇視窗: {e}')
+
+def reveal_file(path):
+    if not path or '\x00' in path:
+        return False
+    p = os.path.abspath(os.path.expanduser(path))
+    target = p if os.path.exists(p) else os.path.dirname(p)
+    if not target or not os.path.exists(target):
+        return False
+    system = platform.system()
+    if system == 'Windows':
+        if os.path.isfile(target):
+            subprocess.Popen(['explorer', '/select,' + os.path.normpath(target)])
+        else:
+            subprocess.Popen(['explorer', os.path.normpath(target)])
+    elif system == 'Darwin':
+        subprocess.Popen(['open', '-R', target] if os.path.isfile(target) else ['open', target])
+    else:
+        subprocess.Popen(['xdg-open', os.path.dirname(target) if os.path.isfile(target) else target])
+    return True
+
 def download(m):
     global proc
     ff = shutil.which('ffmpeg')
@@ -44,11 +114,11 @@ def download(m):
     if fmt not in ('mp4', 'mkv', 'mp3'):
         return send({'type': 'error', 'message': '不支援的格式'})
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', os.path.basename(m.get('name') or 'video')) or 'video'
-    root = os.path.realpath(os.path.join(os.path.expanduser('~'), 'Downloads'))
-    folder = os.path.realpath(os.path.join(root, m.get('folder') or ''))
-    if os.path.commonpath([root, folder]) != root:
-        return send({'type': 'error', 'message': '資料夾必須位於 ~/Downloads 之下'})
-    os.makedirs(folder, exist_ok=True)
+    try:
+        folder = resolve_save_dir(m)
+        os.makedirs(folder, exist_ok=True)
+    except Exception as e:
+        return send({'type': 'error', 'message': f'無法建立下載資料夾: {e}'})
     out = unique(os.path.join(folder, f'{name}.{fmt}'))
 
     raw_hdrs = m.get('headers') or {}
@@ -112,6 +182,16 @@ def main():
         if cmd == 'ping':
             ff = shutil.which('ffmpeg')
             send({'type': 'pong', 'ffmpeg': ffmpeg_version(ff) if ff else None})
+        elif cmd == 'pick_folder':
+            def _pick(init_dir):
+                try:
+                    send({'type': 'picked_folder', 'path': pick_folder(init_dir)})
+                except Exception as e:
+                    send({'type': 'error', 'message': str(e)})
+            threading.Thread(target=_pick, args=(m.get('initial') or '',), daemon=True).start()
+        elif cmd == 'reveal_file':
+            ok = reveal_file(m.get('path') or '')
+            send({'type': 'revealed', 'ok': ok})
         elif cmd == 'download':
             threading.Thread(target=download, args=(m,), daemon=True).start()
         elif cmd == 'cancel' and proc:

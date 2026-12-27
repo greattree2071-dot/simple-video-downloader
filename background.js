@@ -666,7 +666,9 @@ function runNative(jobId, job, S, base) {
     if (origin) headers.Origin = origin;
     if (cookie) headers.Cookie = cookie;
     port.postMessage({
-      cmd: 'download', url: job.url, kind: job.kind, format: job.format, name: base, folder: S.folder,
+      cmd: 'download', url: job.url, kind: job.kind, format: job.format, name: base,
+      folder: resolveFolder(S.folder, job),
+      save_dir: resolveNativePath(S.nativePath, job),
       variant: job.variant ? job.variant.index : null,
       headers
     });
@@ -704,9 +706,9 @@ async function executeJob(jobId, job, S, base) {
     if (job.kind === 'file') {
       await ensureHeaderRule([job.url], effectiveHeaders);
       const ext = job.url.match(/\.(mp4|webm|m4v|mov|mkv)(\?|#|$)/i)?.[1] || 'mp4';
-      const folder = cleanFolder(S.folder);
+      const folder = resolveFolder(S.folder, job);
       const filename = (folder ? folder + '/' : '') + `${base}.${ext}`;
-      const dlId = await chrome.downloads.download({ url: job.url, filename });
+      const dlId = await chrome.downloads.download({ url: job.url, filename, saveAs: !!S.saveAs });
       directDownloads.set(dlId, jobId);
       activeControllers.set(jobId, {
         cancel: () => chrome.downloads.cancel(dlId).catch(() => {})
@@ -853,6 +855,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  if (msg.type === 'reveal-native-path' && msg.path) {
+    (async () => {
+      try {
+        const S = await getSettings();
+        const port = chrome.runtime.connectNative(S.host);
+        port.onMessage.addListener(() => { try { port.disconnect(); } catch {} });
+        port.postMessage({ cmd: 'reveal_file', path: msg.path });
+      } catch {}
+    })();
+    return;
+  }
+
   // Offscreen 回報事件
   if (msg.type === 'job-progress') {
     updateJob(msg.jobId, j => {
@@ -872,8 +886,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'job-save-blob') {
     (async () => {
       try {
-        const dlId = await chrome.downloads.download({ url: msg.blobUrl, filename: msg.filename });
-        const timer = setTimeout(() => finishBlobDownload(dlId), 120000);
+        const dlId = await chrome.downloads.download({
+          url: msg.blobUrl,
+          filename: msg.filename,
+          saveAs: !!msg.saveAs
+        });
+        const timeoutMs = msg.saveAs ? 600000 : 120000;
+        const timer = setTimeout(() => finishBlobDownload(dlId), timeoutMs);
         pendingBlobDownloads.set(dlId, { blobUrl: msg.blobUrl, jobId: msg.jobId, timer });
         await updateJob(msg.jobId, { chromeDownloadId: dlId });
         const [item] = await chrome.downloads.search({ id: dlId });

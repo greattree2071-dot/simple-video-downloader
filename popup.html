@@ -51,6 +51,10 @@
   .pick-btn { border: 1px solid #1a73e8; background: #e8f0fe; color: #1a73e8; border-radius: 5px; padding: 3px 8px; font: 600 12px sans-serif; cursor: pointer; margin-bottom: 4px; }
   .pick-btn:hover { background: #d2e3fc; }
   .notice { background: #fce8e6; color: #c5221f; font-size: 12px; padding: 6px 10px; border-bottom: 1px solid #f5c2c0; }
+  .foot { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-top: 1px solid #e5e5e5; background: #f8f9fa; font-size: 11.5px; color: #555; }
+  .foot-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .foot a { color: #1a73e8; cursor: pointer; text-decoration: none; flex-shrink: 0; }
+  .foot a:hover { text-decoration: underline; }
   select { max-width: 130px; font: 12px sans-serif; }
 </style>
 
@@ -70,6 +74,11 @@
     <button class="btn" id="clear-done">清除已完成</button>
   </div>
   <div id="dl-list" class="empty">目前沒有下載任務</div>
+</div>
+
+<div class="foot">
+  <span class="foot-path" id="save-path">儲存路徑：載入中…</span>
+  <a id="change-path">變更路徑</a>
 </div>
 
 <script src="lib.js"></script>

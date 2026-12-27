@@ -184,12 +184,16 @@ function renderDownloads(jobs) {
       };
       sub.append(cancelBtn);
     } else {
-      if (j.status === 'done' && j.chromeDownloadId) {
+      if (j.status === 'done' && (j.chromeDownloadId || j.path)) {
         const showBtn = document.createElement('button');
         showBtn.className = 'btn';
         showBtn.textContent = '開啟資料夾';
         showBtn.onclick = () => {
-          chrome.runtime.sendMessage({ target: 'background', type: 'reveal-download', downloadId: j.chromeDownloadId });
+          if (j.chromeDownloadId) {
+            chrome.runtime.sendMessage({ target: 'background', type: 'reveal-download', downloadId: j.chromeDownloadId });
+          } else if (j.path) {
+            chrome.runtime.sendMessage({ target: 'background', type: 'reveal-native-path', path: j.path });
+          }
         };
         sub.append(showBtn);
       }
@@ -215,8 +219,20 @@ function renderDownloads(jobs) {
   }
 }
 
+function formatSaveSummary(S) {
+  if (S.preferNative && S.nativePath) return `儲存至：${S.nativePath}` + (S.saveAs ? '（瀏覽器模式每次詢問）' : '');
+  if (S.saveAs) return '儲存至：每次下載前詢問位置';
+  const sub = S.folder ? `預設下載目錄/${S.folder}` : '瀏覽器預設下載目錄';
+  return `儲存至：${sub}`;
+}
+
+$('change-path').onclick = () => chrome.runtime.openOptionsPage();
+
 (async () => {
   const S = await getSettings();
+  const pathText = formatSaveSummary(S);
+  $('save-path').textContent = pathText;
+  $('save-path').title = pathText;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const key = 'tab' + tab.id;
   const session = await chrome.storage.session.get([key, 'downloads']);
