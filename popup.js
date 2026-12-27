@@ -201,6 +201,18 @@ function renderDownloads(jobs) {
     switchTab('downloads');
   }
 
+  $('pick-video').onclick = async () => {
+    const notice = $('notice');
+    notice.hidden = true;
+    const res = await chrome.runtime.sendMessage({ target: 'background', type: 'start-picker', tabId: tab.id }).catch(() => null);
+    if (res?.ok) {
+      window.close();
+    } else {
+      notice.textContent = res?.error || '無法啟動選取模式，請先重新整理此分頁';
+      notice.hidden = false;
+    }
+  };
+
   // 請背景重新對尚未有縮圖的項目向分頁取一次畫面
   if (items.some(it => !it.thumb || it.thumbFallback)) {
     chrome.runtime.sendMessage({ target: 'background', type: 'refresh-thumbs', tabId: tab.id }).catch(() => {});

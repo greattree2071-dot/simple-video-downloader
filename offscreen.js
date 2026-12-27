@@ -155,7 +155,7 @@ async function runJob(jobId, job, S, base) {
   }
 }
 
-chrome.runtime.onMessage.addListener(msg => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.target !== 'offscreen') return;
   if (msg.type === 'run-job') {
     runJob(msg.jobId, msg.job, msg.settings, msg.base);
@@ -167,5 +167,10 @@ chrome.runtime.onMessage.addListener(msg => {
       blobUrls.delete(msg.blobUrl);
       updateKeepalive();
     }
+  } else if (msg.type === 'list-variants') {
+    listVariants(msg.url, msg.kind)
+      .then(variants => sendResponse({ ok: true, variants }))
+      .catch(e => sendResponse({ ok: false, error: e?.message || String(e) }));
+    return true;
   }
 });

@@ -610,4 +610,111 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     scheduleCloseOffscreen();
     return;
   }
+
+  // ---------- 網頁影片元素點選 (Picker) ----------
+  if (msg.type === 'start-picker' && typeof msg.tabId === 'number') {
+    chrome.tabs.sendMessage(msg.tabId, { type: 'picker-start' })
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false, error: '無法啟動選取模式，請先重新整理此分頁（或此頁面不支援）' }));
+    return true;
+  }
+
+  if (msg.type === 'picker-cancel' && sender.tab) {
+    chrome.tabs.sendMessage(sender.tab.id, { type: 'picker-stop' }).catch(() => {});
+    return;
+  }
+
+  if (msg.type === 'picker-restart' && sender.tab) {
+    chrome.tabs.sendMessage(sender.tab.id, { type: 'picker-start' }).catch(() => {});
+    return;
+  }
+
+  if (msg.type === 'picker-picked' && sender.tab) {
+    (async () => {
+      const tabId = sender.tab.id;
+      const frameId = sender.frameId ?? 0;
+      chrome.tabs.sendMessage(tabId, { type: 'picker-stop' }).catch(() => {});
+
+      const meta = msg.meta || {};
+      const directUrls = [...new Set((msg.urls || []).filter(u => u && !u.startsWith('blob:') && !u.startsWith('data:')))];
+      let candidates = [];
+
+      if (directUrls.length) {
+        for (const url of directUrls) {
+          await addItem(tabId, {
+            url,
+            kind: kindOf(url, ''),
+            mime: '',
+            size: 0,
+            frameId,
+            thumb: meta.thumb || '',
+            thumbFallback: !!meta.thumbFallback,
+            duration: meta.duration || 0,
+            width: meta.width || 0,
+            height: meta.height || 0,
+            title: meta.title || '',
+            time: Date.now()
+          });
+        }
+        const key = 'tab' + tabId;
+        const all = (await chrome.storage.session.get(key))[key] || [];
+        candidates = directUrls.map(u => all.find(x => x.url === u)).filter(Boolean);
+      } else {
+        const key = 'tab' + tabId;
+        const all = (await chrome.storage.session.get(key))[key] || [];
+        const sameFrame = all.filter(it => it.frameId === frameId);
+        const pool = sameFrame.length ? sameFrame : all;
+        candidates = [...pool].sort((a, b) => {
+          const score = x => (x.kind !== 'file' ? 2 : 0) + (x.size > 1048576 ? 1 : 0);
+          return score(b) - score(a) || (b.time || 0) - (a.time || 0);
+        });
+        if (candidates.length && (meta.thumb || meta.duration || meta.height)) {
+          await mutateTab(tabId, list => {
+            const top = list.find(x => x.url === candidates[0].url);
+            return top ? mergeMeta(top, meta) : false;
+          });
+          candidates[0] = { ...candidates[0], ...meta, thumb: meta.thumb || candidates[0].thumb || '' };
+        }
+      }
+
+      const S = await getSettings();
+      let tab = sender.tab;
+      try { tab = await chrome.tabs.get(tabId); } catch {}
+      chrome.tabs.sendMessage(tabId, {
+        type: 'picker-confirm',
+        candidates,
+        meta,
+        settings: { format: S.format, quality: S.quality },
+        tabTitle: tab.title || msg.pageTitle || '',
+        tabUrl: tab.url || msg.pageUrl || ''
+      }, { frameId: 0 }).catch(() => {});
+    })();
+    return;
+  }
+
+  if (msg.type === 'get-variants') {
+    (async () => {
+      try {
+        if (msg.kind === 'hls') {
+          const variants = await listVariants(msg.url, 'hls');
+          sendResponse({ ok: true, variants });
+        } else if (msg.kind === 'dash') {
+          await ensureOffscreen();
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'list-variants',
+            url: msg.url,
+            kind: 'dash'
+          });
+          scheduleCloseOffscreen();
+          sendResponse(res || { ok: false, error: '無法解析 DASH 清單' });
+        } else {
+          sendResponse({ ok: true, variants: [] });
+        }
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
+  }
 });

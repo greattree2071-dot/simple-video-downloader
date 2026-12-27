@@ -1,10 +1,28 @@
-// 掃描 <video>/<source>、擷取縮圖與影片資訊(解析度/長度/標題),並回應背景查詢
-const reported = new Map(); // url -> { thumb, fallback, duration, width, height }
+// 掃描 <video>/<source>、擷取縮圖與影片資訊、並提供「直接點選網頁影片元素」模式
+const reported = new Map(); // url -> { thumb, thumbFallback, duration, width, height }
 const hooked = new WeakSet();
 
 function absUrl(u) {
   if (!u) return '';
   try { return new URL(u, location.href).href; } catch { return ''; }
+}
+
+function fmtDur(sec) {
+  sec = Math.round(sec || 0);
+  if (!sec || !Number.isFinite(sec)) return '';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const p = n => String(n).padStart(2, '0');
+  return h ? `${h}:${p(m)}:${p(s)}` : `${m}:${p(s)}`;
+}
+
+function allVideos(root = document) {
+  const out = [...root.querySelectorAll('video')];
+  for (const el of root.querySelectorAll('*')) {
+    if (el.shadowRoot) out.push(...allVideos(el.shadowRoot));
+  }
+  return out;
 }
 
 function captureFrame(video) {
@@ -21,7 +39,6 @@ function captureFrame(video) {
     const ctx = c.getContext('2d');
     if (!ctx) return { dataUrl: '', dark: true };
     ctx.drawImage(video, 0, 0, w, h);
-    // 取樣幾個像素判斷是否為純黑開場畫面
     let sum = 0, cnt = 0;
     const img = ctx.getImageData(0, 0, w, h).data;
     const step = Math.max(4, Math.floor(img.length / 4 / 24)) * 4;
@@ -38,7 +55,6 @@ function captureFrame(video) {
 }
 
 function getPageThumb() {
-  // 1. JSON-LD VideoObject thumbnailUrl
   for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
     try {
       const data = JSON.parse(s.textContent);
@@ -51,7 +67,6 @@ function getPageThumb() {
       }
     } catch {}
   }
-  // 2. OpenGraph / Twitter / image_src meta
   const sel = [
     'meta[property="og:image:secure_url"]',
     'meta[property="og:image"]',
@@ -83,7 +98,7 @@ function metaFromVideo(v) {
 }
 
 function findBestVideo(targetUrl) {
-  const videos = [...document.querySelectorAll('video')];
+  const videos = allVideos();
   if (!videos.length) return null;
   if (targetUrl) {
     for (const v of videos) {
@@ -93,7 +108,6 @@ function findBestVideo(targetUrl) {
       }
     }
   }
-  // 依播放中 > 已解碼 > 可見面積排序
   let best = null, bestScore = -1;
   for (const v of videos) {
     const rect = v.getBoundingClientRect();
@@ -139,7 +153,7 @@ function hookVideo(v) {
 }
 
 function scan() {
-  document.querySelectorAll('video').forEach(v => {
+  allVideos().forEach(v => {
     hookVideo(v);
     report(v.currentSrc || v.src, v);
     v.querySelectorAll('source').forEach(s => report(s.src, v));
@@ -149,13 +163,486 @@ function scan() {
 scan();
 new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || msg.type !== 'get-media-meta') return;
-  const v = findBestVideo(msg.url);
-  const meta = v ? metaFromVideo(v) : { thumb: '', thumbFallback: false, duration: 0, width: 0, height: 0, title: '' };
+// ---------- 網頁影片元素點選 (Picker) 與 Shadow DOM UI ----------
+let pickerActive = false;
+let hoveredVideo = null;
+let uiHost = null;
+let uiShadow = null;
+let hlBox = null;
+let hlTag = null;
+let bannerEl = null;
+let bannerMsg = null;
+let modalEl = null;
+let toastEl = null;
+let toastTimer = null;
+
+function ensureUi() {
+  if (uiHost && uiHost.isConnected) return;
+  uiHost = document.createElement('div');
+  uiHost.id = 'svd-picker-host';
+  uiHost.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+  uiShadow = uiHost.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = `
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .hl { position: fixed; border: 3px solid #1a73e8; background: rgba(26, 115, 232, 0.16); border-radius: 6px; pointer-events: none; box-shadow: 0 0 0 2px rgba(255,255,255,0.75); transition: all 60ms ease-out; display: none; }
+    .hl-tag { position: absolute; top: 6px; left: 6px; background: #1a73e8; color: #fff; font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 4px; box-shadow: 0 2px 6px rgba(0,0,0,0.3); white-space: nowrap; }
+    .banner { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); background: rgba(24, 26, 31, 0.94); color: #fff; padding: 8px 14px; border-radius: 999px; display: flex; align-items: center; gap: 10px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,0.32); pointer-events: auto; }
+    .banner button { border: none; background: rgba(255,255,255,0.18); color: #fff; border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
+    .banner button:hover { background: rgba(255,255,255,0.28); }
+    .modal { position: fixed; top: 18px; right: 18px; width: 360px; max-width: calc(100vw - 36px); background: #fff; color: #222; border-radius: 10px; box-shadow: 0 12px 34px rgba(0,0,0,0.28); border: 1px solid #ddd; overflow: hidden; pointer-events: auto; font-size: 13px; }
+    .m-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; background: #f8f9fa; border-bottom: 1px solid #e5e5e5; font-weight: 600; }
+    .m-close { border: none; background: none; font-size: 18px; line-height: 1; color: #666; cursor: pointer; padding: 0 4px; }
+    .m-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+    .m-preview { display: flex; gap: 10px; align-items: flex-start; }
+    .m-thumb { position: relative; width: 112px; height: 63px; flex-shrink: 0; border-radius: 6px; overflow: hidden; background: #181a1f; display: flex; align-items: center; justify-content: center; }
+    .m-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .m-thumb svg { width: 24px; height: 24px; opacity: 0.45; }
+    .m-badge { position: absolute; bottom: 3px; right: 3px; background: rgba(0,0,0,0.75); color: #fff; font-size: 10px; padding: 1px 4px; border-radius: 3px; font-weight: 600; }
+    .m-info { flex: 1; min-width: 0; }
+    .m-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-word; }
+    .m-sub { color: #666; font-size: 11px; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .m-field { display: flex; flex-direction: column; gap: 3px; }
+    .m-field label { font-size: 11px; color: #555; font-weight: 600; }
+    .m-row { display: flex; gap: 8px; }
+    .m-row > * { flex: 1; min-width: 0; }
+    select { width: 100%; padding: 5px 6px; border: 1px solid #ccc; border-radius: 5px; font: 12px sans-serif; background: #fff; color: #222; }
+    .m-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+    .btn { border: 1px solid #ccc; background: #fff; color: #333; padding: 6px 12px; border-radius: 6px; font-size: 12.5px; cursor: pointer; }
+    .btn:hover { background: #f2f2f2; }
+    .btn-primary { border-color: #1a73e8; background: #1a73e8; color: #fff; font-weight: 600; }
+    .btn-primary:hover { background: #155ec2; }
+    .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+    .hint { color: #555; line-height: 1.5; }
+    .toast { position: fixed; top: 18px; right: 18px; background: rgba(24, 26, 31, 0.94); color: #fff; padding: 10px 14px; border-radius: 8px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.28); pointer-events: auto; }
+  `;
+  uiShadow.append(style);
+  (document.documentElement || document.body).append(uiHost);
+}
+
+function cleanupHostIfIdle() {
+  if (!pickerActive && !modalEl && !toastEl && uiHost) {
+    uiHost.remove();
+    uiHost = null;
+    uiShadow = null;
+  }
+}
+
+function videoAtPoint(x, y) {
+  const candidates = [];
+  for (const v of allVideos()) {
+    const r = v.getBoundingClientRect();
+    if (r.width < 20 || r.height < 20) continue;
+    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      candidates.push({ v, area: r.width * r.height, playing: !v.paused && !v.ended });
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => (b.playing - a.playing) || (a.area - b.area));
+  return candidates[0].v;
+}
+
+function renderHighlight(v) {
+  if (!hlBox) return;
+  if (!v || !v.isConnected) {
+    hlBox.style.display = 'none';
+    return;
+  }
+  const r = v.getBoundingClientRect();
+  if (r.width < 10 || r.height < 10) {
+    hlBox.style.display = 'none';
+    return;
+  }
+  hlBox.style.display = 'block';
+  hlBox.style.left = r.left + 'px';
+  hlBox.style.top = r.top + 'px';
+  hlBox.style.width = r.width + 'px';
+  hlBox.style.height = r.height + 'px';
+  const parts = [];
+  if (v.videoHeight) parts.push(v.videoHeight + 'p');
+  const dur = fmtDur(v.duration);
+  if (dur) parts.push(dur);
+  parts.push('點擊選取此影片');
+  hlTag.textContent = parts.join(' · ');
+}
+
+function isOwnEvent(e) {
+  return uiHost && e.composedPath().includes(uiHost);
+}
+
+function onPickerMove(e) {
+  if (!pickerActive) return;
+  if (isOwnEvent(e)) {
+    hoveredVideo = null;
+    renderHighlight(null);
+    return;
+  }
+  hoveredVideo = videoAtPoint(e.clientX, e.clientY);
+  renderHighlight(hoveredVideo);
+}
+
+function onPickerScroll() {
+  if (pickerActive && hoveredVideo) renderHighlight(hoveredVideo);
+}
+
+function onPickerBlock(e) {
+  if (!pickerActive || isOwnEvent(e)) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}
+
+function onPickerClick(e) {
+  if (!pickerActive || isOwnEvent(e)) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  const v = videoAtPoint(e.clientX, e.clientY) || hoveredVideo;
+  if (!v) {
+    if (bannerMsg) bannerMsg.textContent = '這裡沒有影片元素，請移到影片畫面上再點選（按 Esc 取消）';
+    return;
+  }
+  const urls = [];
+  for (const raw of [v.currentSrc, v.src, ...[...v.querySelectorAll('source')].map(s => s.src)]) {
+    if (raw && !raw.startsWith('blob:') && !raw.startsWith('data:')) {
+      const u = absUrl(raw);
+      if (u && !urls.includes(u)) urls.push(u);
+    }
+  }
+  const meta = metaFromVideo(v);
   if (!meta.thumb) {
     const pt = getPageThumb();
     if (pt) { meta.thumb = pt; meta.thumbFallback = true; }
   }
-  sendResponse(meta);
+  chrome.runtime.sendMessage({
+    target: 'background',
+    type: 'picker-picked',
+    urls,
+    meta,
+    pageTitle: document.title,
+    pageUrl: location.href
+  }).catch(() => {});
+}
+
+function onPickerKey(e) {
+  if (e.key !== 'Escape') return;
+  if (pickerActive) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    chrome.runtime.sendMessage({ target: 'background', type: 'picker-cancel' }).catch(() => {});
+  } else if (modalEl) {
+    closeConfirmModal();
+  }
+}
+
+function startPicker() {
+  closeConfirmModal();
+  if (pickerActive) return;
+  pickerActive = true;
+  hoveredVideo = null;
+  ensureUi();
+
+  hlBox = document.createElement('div');
+  hlBox.className = 'hl';
+  hlTag = document.createElement('div');
+  hlTag.className = 'hl-tag';
+  hlBox.append(hlTag);
+  uiShadow.append(hlBox);
+
+  if (window === window.top) {
+    bannerEl = document.createElement('div');
+    bannerEl.className = 'banner';
+    bannerMsg = document.createElement('span');
+    bannerMsg.textContent = '請移到要下載的影片上並點擊（按 Esc 取消）';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.textContent = '取消';
+    cancelBtn.onclick = () => chrome.runtime.sendMessage({ target: 'background', type: 'picker-cancel' }).catch(() => {});
+    bannerEl.append(bannerMsg, cancelBtn);
+    uiShadow.append(bannerEl);
+  }
+
+  document.documentElement.style.cursor = 'crosshair';
+  window.addEventListener('mousemove', onPickerMove, true);
+  window.addEventListener('pointerdown', onPickerBlock, true);
+  window.addEventListener('mousedown', onPickerBlock, true);
+  window.addEventListener('mouseup', onPickerBlock, true);
+  window.addEventListener('click', onPickerClick, true);
+  window.addEventListener('keydown', onPickerKey, true);
+  window.addEventListener('scroll', onPickerScroll, true);
+  window.addEventListener('resize', onPickerScroll, true);
+}
+
+function stopPicker() {
+  if (!pickerActive) return;
+  pickerActive = false;
+  hoveredVideo = null;
+  document.documentElement.style.cursor = '';
+  window.removeEventListener('mousemove', onPickerMove, true);
+  window.removeEventListener('pointerdown', onPickerBlock, true);
+  window.removeEventListener('mousedown', onPickerBlock, true);
+  window.removeEventListener('mouseup', onPickerBlock, true);
+  window.removeEventListener('click', onPickerClick, true);
+  window.removeEventListener('keydown', onPickerKey, true);
+  window.removeEventListener('scroll', onPickerScroll, true);
+  window.removeEventListener('resize', onPickerScroll, true);
+  if (hlBox) { hlBox.remove(); hlBox = null; hlTag = null; }
+  if (bannerEl) { bannerEl.remove(); bannerEl = null; bannerMsg = null; }
+  cleanupHostIfIdle();
+}
+
+function closeConfirmModal() {
+  if (modalEl) { modalEl.remove(); modalEl = null; }
+  window.removeEventListener('keydown', onPickerKey, true);
+  cleanupHostIfIdle();
+}
+
+function showToast(text) {
+  if (window !== window.top) return;
+  ensureUi();
+  if (toastEl) toastEl.remove();
+  if (toastTimer) clearTimeout(toastTimer);
+  toastEl = document.createElement('div');
+  toastEl.className = 'toast';
+  toastEl.textContent = text;
+  uiShadow.append(toastEl);
+  toastTimer = setTimeout(() => {
+    if (toastEl) { toastEl.remove(); toastEl = null; }
+    toastTimer = null;
+    cleanupHostIfIdle();
+  }, 3000);
+}
+
+function showConfirmModal({ candidates, meta, settings, tabTitle, tabUrl }) {
+  if (window !== window.top) return;
+  closeConfirmModal();
+  ensureUi();
+  window.addEventListener('keydown', onPickerKey, true);
+
+  modalEl = document.createElement('div');
+  modalEl.className = 'modal';
+
+  const head = document.createElement('div');
+  head.className = 'm-head';
+  const headTitle = document.createElement('span');
+  headTitle.textContent = '已選取影片';
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'm-close';
+  closeBtn.textContent = '×';
+  closeBtn.onclick = closeConfirmModal;
+  head.append(headTitle, closeBtn);
+
+  const body = document.createElement('div');
+  body.className = 'm-body';
+
+  if (!candidates || !candidates.length) {
+    const hint = document.createElement('div');
+    hint.className = 'hint';
+    hint.textContent = '尚未偵測到此影片的串流網址。若是 HLS/DASH 播放器，請先按播放幾秒後再重新選取。';
+    const actions = document.createElement('div');
+    actions.className = 'm-actions';
+    const retry = document.createElement('button');
+    retry.className = 'btn btn-primary';
+    retry.textContent = '重新選取';
+    retry.onclick = () => {
+      closeConfirmModal();
+      chrome.runtime.sendMessage({ target: 'background', type: 'picker-restart' }).catch(() => startPicker());
+    };
+    const cancel = document.createElement('button');
+    cancel.className = 'btn';
+    cancel.textContent = '關閉';
+    cancel.onclick = closeConfirmModal;
+    actions.append(cancel, retry);
+    body.append(hint, actions);
+    modalEl.append(head, body);
+    uiShadow.append(modalEl);
+    return;
+  }
+
+  let selected = candidates[0];
+  let variants = [];
+
+  // 縮圖與標題預覽
+  const preview = document.createElement('div');
+  preview.className = 'm-preview';
+  const thumbBox = document.createElement('div');
+  thumbBox.className = 'm-thumb';
+  thumbBox.innerHTML = '<svg viewBox="0 0 24 24" fill="#fff"><path d="M8 5v14l11-7z"/></svg>';
+  const thumbSrc = meta?.thumb || selected.thumb || '';
+  if (thumbSrc) {
+    const img = document.createElement('img');
+    img.referrerPolicy = 'no-referrer';
+    img.src = thumbSrc;
+    img.onerror = () => img.remove();
+    thumbBox.append(img);
+  }
+  const durStr = fmtDur(meta?.duration || selected.duration);
+  const resStr = (meta?.height || selected.height) ? `${meta?.height || selected.height}p` : '';
+  if (durStr || resStr) {
+    const b = document.createElement('span');
+    b.className = 'm-badge';
+    b.textContent = [resStr, durStr].filter(Boolean).join(' · ');
+    thumbBox.append(b);
+  }
+
+  const info = document.createElement('div');
+  info.className = 'm-info';
+  const titleEl = document.createElement('div');
+  titleEl.className = 'm-title';
+  titleEl.textContent = meta?.title || selected.title || tabTitle || '影片';
+  const subEl = document.createElement('div');
+  subEl.className = 'm-sub';
+  info.append(titleEl, subEl);
+  preview.append(thumbBox, info);
+  body.append(preview);
+
+  // 多個候選串流時提供選擇
+  let srcSelect = null;
+  if (candidates.length > 1) {
+    const fWrap = document.createElement('div');
+    fWrap.className = 'm-field';
+    const lbl = document.createElement('label');
+    lbl.textContent = `偵測到 ${candidates.length} 個來源`;
+    srcSelect = document.createElement('select');
+    candidates.forEach((c, i) => {
+      const sz = c.size ? ` (${(c.size / 1048576).toFixed(1)} MB)` : '';
+      let shortUrl = c.url;
+      try { const u = new URL(c.url); shortUrl = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || u.hostname); } catch {}
+      srcSelect.append(new Option(`[${c.kind.toUpperCase()}] ${shortUrl}${sz}`, i));
+    });
+    fWrap.append(lbl, srcSelect);
+    body.append(fWrap);
+  }
+
+  // 畫質 & 格式列
+  const optRow = document.createElement('div');
+  optRow.className = 'm-row';
+
+  const qWrap = document.createElement('div');
+  qWrap.className = 'm-field';
+  const qLbl = document.createElement('label');
+  qLbl.textContent = '畫質';
+  const qSelect = document.createElement('select');
+  qWrap.append(qLbl, qSelect);
+
+  const fWrap = document.createElement('div');
+  fWrap.className = 'm-field';
+  const fLbl = document.createElement('label');
+  fLbl.textContent = '格式';
+  const fSelect = document.createElement('select');
+  for (const x of ['mp4', 'mkv', 'mp3']) {
+    fSelect.append(new Option(x === 'mp3' ? 'mp3 (僅音訊)' : x + (x === 'mkv' ? ' (native)' : ''), x));
+  }
+  fSelect.value = settings?.format || 'mp4';
+  fWrap.append(fLbl, fSelect);
+
+  optRow.append(qWrap, fWrap);
+  body.append(optRow);
+
+  const actions = document.createElement('div');
+  actions.className = 'm-actions';
+  const repickBtn = document.createElement('button');
+  repickBtn.className = 'btn';
+  repickBtn.textContent = '重選';
+  repickBtn.onclick = () => {
+    closeConfirmModal();
+    chrome.runtime.sendMessage({ target: 'background', type: 'picker-restart' }).catch(() => startPicker());
+  };
+  const dlBtn = document.createElement('button');
+  dlBtn.className = 'btn btn-primary';
+  dlBtn.textContent = '立即下載';
+  actions.append(repickBtn, dlBtn);
+  body.append(actions);
+
+  let loadSeq = 0;
+  async function syncSelected() {
+    const seq = ++loadSeq;
+    variants = [];
+    dlBtn.disabled = false;
+    subEl.textContent = `[${selected.kind.toUpperCase()}] ${selected.url}`;
+    subEl.title = selected.url;
+
+    if (selected.kind === 'file') {
+      qWrap.style.display = 'none';
+      return;
+    }
+    qWrap.style.display = '';
+    qSelect.textContent = '';
+    qSelect.append(new Option('載入畫質…', ''));
+    const res = await chrome.runtime.sendMessage({
+      target: 'background',
+      type: 'get-variants',
+      url: selected.url,
+      kind: selected.kind
+    }).catch(e => ({ ok: false, error: e?.message || '載入失敗' }));
+    if (seq !== loadSeq) return;
+    qSelect.textContent = '';
+    if (!res?.ok) {
+      qSelect.append(new Option(res?.error || '無法載入畫質', ''));
+      dlBtn.disabled = true;
+      return;
+    }
+    variants = res.variants || [];
+    if (!variants.length) {
+      qSelect.append(new Option('預設', ''));
+    } else {
+      variants.forEach((v, i) => qSelect.append(new Option(v.label, i)));
+      if (settings?.quality === 'lowest') qSelect.value = String(variants.length - 1);
+    }
+  }
+
+  if (srcSelect) {
+    srcSelect.onchange = () => {
+      selected = candidates[+srcSelect.value] || candidates[0];
+      syncSelected();
+    };
+  }
+
+  dlBtn.onclick = async () => {
+    dlBtn.disabled = true;
+    const v = variants[+qSelect.value] || null;
+    let host = '';
+    try { host = new URL(tabUrl || location.href).hostname; } catch {}
+    const job = {
+      url: selected.url,
+      kind: selected.kind,
+      title: meta?.title || selected.title || tabTitle || document.title,
+      host,
+      referer: tabUrl || location.href,
+      thumb: meta?.thumb || selected.thumb || '',
+      format: fSelect.value,
+      variant: v ? { index: v.index, url: v.url, id: v.id } : null
+    };
+    await chrome.runtime.sendMessage({ target: 'background', type: 'start-download', job });
+    closeConfirmModal();
+    showToast('✓ 已開始下載（可點右上角擴充功能圖示查看進度）');
+  };
+
+  modalEl.append(head, body);
+  uiShadow.append(modalEl);
+  syncSelected();
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg) return;
+  if (msg.type === 'get-media-meta') {
+    const v = findBestVideo(msg.url);
+    const meta = v ? metaFromVideo(v) : { thumb: '', thumbFallback: false, duration: 0, width: 0, height: 0, title: '' };
+    if (!meta.thumb) {
+      const pt = getPageThumb();
+      if (pt) { meta.thumb = pt; meta.thumbFallback = true; }
+    }
+    sendResponse(meta);
+    return;
+  }
+  if (msg.type === 'picker-start') {
+    startPicker();
+    sendResponse({ ok: true });
+    return;
+  }
+  if (msg.type === 'picker-stop') {
+    stopPicker();
+    return;
+  }
+  if (msg.type === 'picker-confirm') {
+    showConfirmModal(msg);
+    return;
+  }
 });
