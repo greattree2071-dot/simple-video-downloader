@@ -309,14 +309,50 @@ async function addItem(tabId, item) {
   }
 }
 
+async function pageFetch(tabId, frameId, url, as = 'text', headers = null) {
+  if (typeof tabId !== 'number' || tabId < 0) return { ok: false, error: '無效的分頁' };
+  const fid = typeof frameId === 'number' ? frameId : 0;
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'page-fetch', url, as, headers }, { frameId: fid });
+    if (res && res.ok) return res;
+    if (fid !== 0) {
+      const topRes = await chrome.tabs.sendMessage(tabId, { type: 'page-fetch', url, as, headers }, { frameId: 0 }).catch(() => null);
+      if (topRes && topRes.ok) return topRes;
+    }
+    return res || { ok: false, error: '原分頁無法回應' };
+  } catch (e) {
+    if (fid !== 0) {
+      try {
+        const topRes = await chrome.tabs.sendMessage(tabId, { type: 'page-fetch', url, as, headers }, { frameId: 0 });
+        if (topRes) return topRes;
+      } catch {}
+    }
+    return { ok: false, error: e?.message || '無法連線原分頁' };
+  }
+}
+
+async function fetchTextWithFallback(url, tabId, frameId, reqHeaders, signal) {
+  await ensureHeaderRule([url], reqHeaders);
+  try {
+    return await fetchText(url, signal);
+  } catch (e) {
+    if (signal?.aborted || e?.name === 'AbortError') throw e;
+    if (typeof tabId === 'number' && tabId >= 0) {
+      const pf = await pageFetch(tabId, frameId, url, 'text');
+      if (pf?.ok && typeof pf.text === 'string') return pf.text;
+    }
+    throw e;
+  }
+}
+
 async function handleHlsDetected(tabId, item) {
   if (tabId < 0 || await blacklisted(tabId)) return;
   if (isKnownHlsChild(tabId, item.url)) return;
   try {
-    await ensureHeaderRule([item.url], item.reqHeaders);
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 8000);
-    const text = await fetchText(item.url, ac.signal).finally(() => clearTimeout(timer));
+    const text = await fetchTextWithFallback(item.url, tabId, item.frameId, item.reqHeaders, ac.signal)
+      .finally(() => clearTimeout(timer));
     if (text.includes('#EXT-X-STREAM-INF')) {
       const variants = parseHlsMaster(text, item.url)
         .sort((a, b) => b.bandwidth - a.bandwidth)
@@ -392,7 +428,7 @@ chrome.webRequest.onHeadersReceived.addListener(d => {
 
   const init = d.initiator && /^https?:\/\//.test(d.initiator) ? d.initiator : '';
   const referer = captured?.referer || (init ? init + '/' : '');
-  const origin = captured?.origin || '';
+  const origin = captured?.origin || (kind !== 'file' && init ? init : '');
   if (captured?.cookie) rememberCookie(d.url, captured.cookie);
   const reqHeaders = (referer || origin) ? { referer, origin } : null;
 
@@ -813,7 +849,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'start-download') {
     (async () => {
       const S = await getSettings();
-      const job = msg.job;
+      const job = {
+        ...msg.job,
+        tabId: typeof msg.job.tabId === 'number' ? msg.job.tabId : (sender.tab?.id ?? -1),
+        frameId: typeof msg.job.frameId === 'number' ? msg.job.frameId : (sender.frameId ?? 0)
+      };
       const base = makeName(S.filename, job);
       const id = 'job_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
       const record = {
@@ -1046,21 +1086,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'job-page-fetch') {
+    pageFetch(msg.tabId, msg.frameId, msg.url, msg.as || 'base64', msg.headers || null)
+      .then(res => sendResponse(res))
+      .catch(e => sendResponse({ ok: false, error: e?.message || String(e) }));
+    return true;
+  }
+
   if (msg.type === 'get-variants') {
     (async () => {
       try {
+        const tabId = typeof msg.tabId === 'number' ? msg.tabId : (sender.tab?.id ?? -1);
+        const frameId = typeof msg.frameId === 'number' ? msg.frameId : (sender.frameId ?? 0);
         await ensureHeaderRule([msg.url], msg.reqHeaders);
         if (msg.kind === 'hls') {
-          const variants = await listVariants(msg.url, 'hls');
+          const text = await fetchTextWithFallback(msg.url, tabId, frameId, msg.reqHeaders);
+          const variants = text.includes('#EXT-X-STREAM-INF')
+            ? parseHlsMaster(text, msg.url)
+                .sort((a, b) => b.bandwidth - a.bandwidth)
+                .map(v => ({ ...v, label: label(v) }))
+            : [];
           if (variants.length) ensureHeaderRule(variants.map(v => v.url), msg.reqHeaders);
           sendResponse({ ok: true, variants });
         } else if (msg.kind === 'dash') {
+          const text = await fetchTextWithFallback(msg.url, tabId, frameId, msg.reqHeaders);
           await ensureOffscreen();
           const res = await chrome.runtime.sendMessage({
             target: 'offscreen',
             type: 'list-variants',
             url: msg.url,
-            kind: 'dash'
+            kind: 'dash',
+            text
           });
           scheduleCloseOffscreen();
           sendResponse(res || { ok: false, error: '無法解析 DASH 清單' });

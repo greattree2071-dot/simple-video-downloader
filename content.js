@@ -598,6 +598,7 @@ function showConfirmModal({ candidates, meta, settings, tabTitle, tabUrl }) {
       type: 'get-variants',
       url: selected.url,
       kind: selected.kind,
+      frameId: selected.frameId ?? 0,
       reqHeaders: selected.reqHeaders || (tabUrl ? { referer: tabUrl, origin: '' } : null)
     }).catch(e => ({ ok: false, error: e?.message || '載入失敗' }));
     if (seq !== loadSeq) return;
@@ -633,6 +634,7 @@ function showConfirmModal({ candidates, meta, settings, tabTitle, tabUrl }) {
       kind: selected.kind,
       title: meta?.title || selected.title || tabTitle || document.title,
       host,
+      frameId: selected.frameId ?? 0,
       referer: tabUrl || location.href,
       reqHeaders: selected.reqHeaders || null,
       thumb: meta?.thumb || selected.thumb || '',
@@ -649,6 +651,39 @@ function showConfirmModal({ candidates, meta, settings, tabTitle, tabUrl }) {
   syncSelected();
 }
 
+function bufToBase64(buf) {
+  const u8 = new Uint8Array(buf);
+  const chunks = [];
+  for (let i = 0; i < u8.length; i += 0x8000) {
+    chunks.push(String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)));
+  }
+  return btoa(chunks.join(''));
+}
+
+async function handlePageFetch(msg) {
+  const opts = {};
+  if (msg.headers && typeof msg.headers === 'object') opts.headers = msg.headers;
+  let r;
+  try {
+    r = await fetch(msg.url, { ...opts, credentials: 'same-origin' });
+    if (r.status === 401 || r.status === 403) {
+      try {
+        const r2 = await fetch(msg.url, { ...opts, credentials: 'include' });
+        if (r2.ok) r = r2;
+      } catch {}
+    }
+  } catch (e) {
+    r = await fetch(msg.url, { ...opts, credentials: 'include' });
+  }
+  if (!r.ok) {
+    return { ok: false, status: r.status, error: `${r.status} ${msg.url}` };
+  }
+  if (msg.as === 'text') {
+    return { ok: true, text: await r.text() };
+  }
+  return { ok: true, b64: bufToBase64(await r.arrayBuffer()) };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
   if (msg.type === 'get-media-meta') {
@@ -661,6 +696,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse(meta);
     return;
   }
+  if (msg.type === 'page-fetch') {
+    handlePageFetch(msg)
+      .then(res => sendResponse(res))
+      .catch(e => sendResponse({ ok: false, error: e?.message || String(e) }));
+    return true;
+  }
   if (msg.type === 'picker-start') {
     startPicker();
     sendResponse({ ok: true });
@@ -668,10 +709,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'picker-stop') {
     stopPicker();
+    sendResponse({ ok: true });
     return;
   }
   if (msg.type === 'picker-confirm') {
     showConfirmModal(msg);
+    sendResponse({ ok: true });
     return;
   }
 });

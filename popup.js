@@ -455,6 +455,8 @@ $('change-path').onclick = () => chrome.runtime.openOptionsPage();
           type: 'get-variants',
           url: it.url,
           kind: it.kind,
+          tabId: tab.id,
+          frameId: it.frameId ?? 0,
           reqHeaders
         }).then(res => {
           if (res?.ok) {
@@ -479,6 +481,8 @@ $('change-path').onclick = () => chrome.runtime.openOptionsPage();
         kind: it.kind,
         title: state.title || state.pageTitle || cleanPageTitle(tab.title) || tab.title,
         host,
+        tabId: tab.id,
+        frameId: it.frameId ?? 0,
         referer: tab.url,
         reqHeaders: state.reqHeaders || null,
         thumb: state.thumb || fallbackThumb || '',
