@@ -483,7 +483,7 @@ $('change-path').onclick = () => chrome.runtime.openOptionsPage();
         reqHeaders: state.reqHeaders || null,
         thumb: state.thumb || fallbackThumb || '',
         format: f.value,
-        variant: v ? { index: v.index, url: v.url, id: v.id } : null
+        variant: v ? { index: v.index, url: v.url, id: v.id, audioUrl: v.audioUrl || '' } : null
       };
       await chrome.runtime.sendMessage({ target: 'background', type: 'start-download', job });
       switchTab('downloads');

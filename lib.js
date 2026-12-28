@@ -34,37 +34,69 @@ function resolveNativePath(tpl, ctx = {}) {
     .replace(/\{host\}/g, sanitize(ctx.host || 'unknown'))
     .replace(/\{date\}/g, dateStamp(true));
 }
-async function fetchText(url, signal) {
-  const r = await fetch(url, { signal, credentials: 'include' }); if (!r.ok) throw new Error(`${r.status} ${url}`); return r.text();
-}
-async function fetchBuf(url, tries = 3, signal) {
-  for (let k = 0; ; k++) {
-    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-    try { const r = await fetch(url, { signal, credentials: 'include' }); if (!r.ok) throw new Error(r.status + ' ' + url); return await r.arrayBuffer(); }
-    catch (e) { if (signal?.aborted || k >= tries - 1) throw e; await sleep(500 * (k + 1)); }
+async function fetchWithCredFallback(url, opts) {
+  try {
+    return await fetch(url, { ...opts, credentials: 'include' });
+  } catch (e) {
+    if (opts?.signal?.aborted || e?.name === 'AbortError') throw e;
+    return await fetch(url, { ...opts, credentials: 'omit' });
   }
 }
-async function fetchAll(urls, conc, cb, signal) {
-  const out = new Array(urls.length); let next = 0, done = 0;
-  await Promise.all(Array.from({ length: Math.min(conc, urls.length) }, async () => {
-    while (next < urls.length) {
+async function fetchText(url, signal) {
+  const r = await fetchWithCredFallback(url, { signal });
+  if (!r.ok) throw new Error(`${r.status} ${url}`);
+  return r.text();
+}
+async function fetchBuf(entry, tries = 3, signal) {
+  const url = typeof entry === 'string' ? entry : entry.url;
+  const headers = typeof entry === 'string' ? undefined : entry.headers;
+  for (let k = 0; ; k++) {
+    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+    try {
+      const r = await fetchWithCredFallback(url, { signal, headers });
+      if (!r.ok) throw new Error(r.status + ' ' + url);
+      return await r.arrayBuffer();
+    } catch (e) {
+      if (signal?.aborted || k >= tries - 1) throw e;
+      await sleep(500 * (k + 1));
+    }
+  }
+}
+async function fetchAll(entries, conc, cb, signal) {
+  const out = new Array(entries.length); let next = 0, done = 0;
+  await Promise.all(Array.from({ length: Math.min(conc, entries.length) }, async () => {
+    while (next < entries.length) {
       if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-      const i = next++; out[i] = await fetchBuf(urls[i], 3, signal); cb && cb(++done, urls.length);
+      const i = next++; out[i] = await fetchBuf(entries[i], 3, signal); cb && cb(++done, entries.length);
     }
   }));
   return out;
 }
 
 // ---------- HLS ----------
+function parseHlsAudioGroups(lines, base) {
+  const groups = {};
+  for (const l of lines) {
+    if (!l.startsWith('#EXT-X-MEDIA:') || !/TYPE=AUDIO\b/.test(l)) continue;
+    const gm = l.match(/GROUP-ID="([^"]+)"/), um = l.match(/URI="([^"]+)"/);
+    if (!gm || !um) continue;
+    const gid = gm[1], uri = abs(um[1], base), isDef = /DEFAULT=YES\b/.test(l);
+    if (!groups[gid] || isDef) groups[gid] = uri;
+  }
+  return groups;
+}
 function parseHlsMaster(text, base) {
   const L = text.split(/\r?\n/).map(s => s.trim()), out = [];
+  const audioGroups = parseHlsAudioGroups(L, base);
   L.forEach((l, i) => {
     if (!l.startsWith('#EXT-X-STREAM-INF:')) return;
     const bw = +(l.match(/[:,]BANDWIDTH=(\d+)/) || [])[1] || 0;
     const res = l.match(/RESOLUTION=(\d+)x(\d+)/) || [];
+    const am = l.match(/AUDIO="([^"]+)"/);
+    const audioUrl = am && audioGroups[am[1]] ? audioGroups[am[1]] : '';
     let j = i + 1; while (j < L.length && (L[j] === '' || L[j].startsWith('#'))) j++;
     if (j < L.length && L[j]) {
-      out.push({ index: out.length, bandwidth: bw, height: +res[2] || 0, url: abs(L[j], base) });
+      out.push({ index: out.length, bandwidth: bw, height: +res[2] || 0, url: abs(L[j], base), audioUrl });
     }
   });
   return out;

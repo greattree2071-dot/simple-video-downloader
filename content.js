@@ -637,7 +637,7 @@ function showConfirmModal({ candidates, meta, settings, tabTitle, tabUrl }) {
       reqHeaders: selected.reqHeaders || null,
       thumb: meta?.thumb || selected.thumb || '',
       format: fSelect.value,
-      variant: v ? { index: v.index, url: v.url, id: v.id } : null
+      variant: v ? { index: v.index, url: v.url, id: v.id, audioUrl: v.audioUrl || '' } : null
     };
     await chrome.runtime.sendMessage({ target: 'background', type: 'start-download', job });
     closeConfirmModal();

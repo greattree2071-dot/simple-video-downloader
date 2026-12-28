@@ -58,52 +58,71 @@ async function ensureHeaders(urls, reqHeaders) {
   await sendBg({ type: 'ensure-headers', urls: [...uniqueHosts.values()], reqHeaders });
 }
 
-async function jsHls(jobId, job, S, base, signal, reportProgress, log) {
-  let url = job.variant?.url || job.url;
-  await ensureHeaders([url], job.reqHeaders);
-  let t = await fetchText(url, signal);
-  if (t.includes('#EXT-X-STREAM-INF')) {
-    url = parseHlsMaster(t, url).sort((a, b) => b.bandwidth - a.bandwidth)[0].url;
-    await ensureHeaders([url], job.reqHeaders);
-    t = await fetchText(url, signal);
-  }
+function parseByteRange(spec, prevEnd) {
+  const m = String(spec || '').match(/^(\d+)(?:@(\d+))?$/);
+  if (!m) return null;
+  const len = +m[1];
+  const start = m[2] !== undefined ? +m[2] : (prevEnd >= 0 ? prevEnd + 1 : 0);
+  return { start, end: start + len - 1 };
+}
+
+async function downloadHlsMedia(playlistUrl, preloadedText, job, S, signal, onProg, log) {
+  await ensureHeaders([playlistUrl], job.reqHeaders);
+  const t = preloadedText ?? await fetchText(playlistUrl, signal);
   const L = t.split(/\r?\n/).map(s => s.trim());
   if (L.some(l => /^#EXT-X-KEY/.test(l) && !/METHOD=(NONE|AES-128)/.test(l))) {
     throw new Error('此串流使用 DRM/不支援的加密');
-  }
-  if (L.some(l => l.startsWith('#EXT-X-BYTERANGE'))) {
-    throw new Error('BYTERANGE 串流請使用 native 模式');
   }
   if (t.includes('#EXT-X-PLAYLIST-TYPE:EVENT') || !t.includes('#EXT-X-ENDLIST')) {
     log('警告:可能是直播串流,僅下載目前清單內的分段');
   }
   const ms = L.find(l => l.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
   let seq = ms ? +ms.split(':')[1] : 0;
-  let key = null, iv = null, map = null;
+  let key = null, iv = null, map = null, pendingRange = null;
+  const lastEndByUrl = new Map();
   const segs = [];
+
   for (const l of L) {
     if (l.startsWith('#EXT-X-KEY')) {
       if (l.includes('AES-128')) {
-        key = abs(l.match(/URI="([^"]+)"/)[1], url);
+        const um = l.match(/URI="([^"]+)"/);
+        if (um) key = abs(um[1], playlistUrl);
         const m = l.match(/IV=0x([0-9a-f]+)/i);
         iv = m && m[1];
       } else key = null;
     } else if (l.startsWith('#EXT-X-MAP')) {
-      map = abs(l.match(/URI="([^"]+)"/)[1], url);
+      const um = l.match(/URI="([^"]+)"/);
+      if (um) {
+        const bm = l.match(/BYTERANGE="([^"]+)"/);
+        const br = bm ? parseByteRange(bm[1], -1) : null;
+        map = { url: abs(um[1], playlistUrl), headers: br ? { Range: `bytes=${br.start}-${br.end}` } : undefined };
+      }
+    } else if (l.startsWith('#EXT-X-BYTERANGE:')) {
+      pendingRange = l.slice('#EXT-X-BYTERANGE:'.length).trim();
     } else if (l && !l.startsWith('#')) {
-      segs.push({ url: abs(l, url), key, iv, seq: seq++ });
+      const segUrl = abs(l, playlistUrl);
+      let headers;
+      if (pendingRange) {
+        const br = parseByteRange(pendingRange, lastEndByUrl.get(segUrl) ?? -1);
+        if (br) {
+          headers = { Range: `bytes=${br.start}-${br.end}` };
+          lastEndByUrl.set(segUrl, br.end);
+        }
+        pendingRange = null;
+      }
+      segs.push({ url: segUrl, headers, key, iv, seq: seq++ });
     }
   }
   if (!segs.length) throw new Error('找不到分段');
-  await ensureHeaders([map, ...segs.map(s => s.url), ...segs.map(s => s.key)], job.reqHeaders);
+
+  await ensureHeaders([map?.url, ...segs.map(s => s.url), ...segs.map(s => s.key)], job.reqHeaders);
   const cache = {};
   const bufs = await fetchAll(
-    segs.map(s => s.url),
+    segs.map(s => s.headers ? { url: s.url, headers: s.headers } : s.url),
     S.concurrency,
-    (a, b) => reportProgress((a / b) * 95, `下載中 ${a}/${b}`),
+    onProg,
     signal
   );
-  reportProgress(97, '組裝檔案中…');
   const parts = [];
   if (map) parts.push(await fetchBuf(map, 3, signal));
   for (let i = 0; i < segs.length; i++) {
@@ -112,9 +131,55 @@ async function jsHls(jobId, job, S, base, signal, reportProgress, log) {
       ? await decryptSeg(bufs[i], segs[i].key, segs[i].iv, segs[i].seq, cache, signal)
       : bufs[i]);
   }
-  const ext = map ? 'mp4' : 'ts';
-  await saveBlob(jobId, new Blob(parts, { type: map ? 'video/mp4' : 'video/mp2t' }), `${base}.${ext}`, S, job);
-  return `完成: ${base}.${ext}` + (ext === 'ts' ? ' (可用 ffmpeg -c copy 轉 mp4)' : '');
+  const isFmp4 = !!map;
+  return {
+    blob: new Blob(parts, { type: isFmp4 ? 'video/mp4' : 'video/mp2t' }),
+    ext: isFmp4 ? 'mp4' : 'ts'
+  };
+}
+
+async function jsHls(jobId, job, S, base, signal, reportProgress, log) {
+  let url = job.variant?.url || job.url;
+  let audioUrl = job.variant?.audioUrl || '';
+  await ensureHeaders([url], job.reqHeaders);
+  let text = await fetchText(url, signal);
+  if (text.includes('#EXT-X-STREAM-INF')) {
+    const vars = parseHlsMaster(text, url).sort((a, b) => b.bandwidth - a.bandwidth);
+    if (!vars.length) throw new Error('主清單中找不到可用畫質');
+    const chosen = vars[0];
+    url = chosen.url;
+    if (!audioUrl && chosen.audioUrl) audioUrl = chosen.audioUrl;
+    text = null;
+  }
+
+  if (audioUrl && audioUrl !== url) {
+    const vid = await downloadHlsMedia(
+      url, text, job, S, signal,
+      (a, b) => reportProgress((a / b) * 75, `下載視訊 ${a}/${b}`),
+      log
+    );
+    const aud = await downloadHlsMedia(
+      audioUrl, null, job, S, signal,
+      (a, b) => reportProgress(75 + (a / b) * 22, `下載音訊 ${a}/${b}`),
+      log
+    );
+    reportProgress(98, '儲存檔案中…');
+    const vName = `${base}.video.${vid.ext}`;
+    const aName = `${base}.audio.${aud.ext === 'mp4' ? 'm4a' : aud.ext}`;
+    await saveBlob(jobId, vid.blob, vName, S, job);
+    await saveBlob(jobId, aud.blob, aName, S, job);
+    log(`ffmpeg -i "${vName}" -i "${aName}" -c copy "${base}.mp4"\n(安裝 native host 後可自動合併音視訊)`);
+    return '完成 (HLS 音視訊分開儲存,請見下方合併指令)';
+  }
+
+  const media = await downloadHlsMedia(
+    url, text, job, S, signal,
+    (a, b) => reportProgress((a / b) * 95, `下載中 ${a}/${b}`),
+    log
+  );
+  reportProgress(98, '儲存檔案中…');
+  await saveBlob(jobId, media.blob, `${base}.${media.ext}`, S, job);
+  return `完成: ${base}.${media.ext}` + (media.ext === 'ts' ? ' (可用 ffmpeg -c copy 轉 mp4)' : '');
 }
 
 async function jsDash(jobId, job, S, base, signal, reportProgress, log) {
@@ -177,15 +242,18 @@ async function runJob(jobId, job, S, base) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.target !== 'offscreen') return;
   if (msg.type === 'run-job') {
+    sendResponse({ ok: true });
     runJob(msg.jobId, msg.job, msg.settings, msg.base);
   } else if (msg.type === 'cancel-job') {
     controllers.get(msg.jobId)?.abort();
+    sendResponse({ ok: true });
   } else if (msg.type === 'revoke-blob') {
     if (blobUrls.has(msg.blobUrl)) {
       URL.revokeObjectURL(msg.blobUrl);
       blobUrls.delete(msg.blobUrl);
       updateKeepalive();
     }
+    sendResponse({ ok: true });
   } else if (msg.type === 'list-variants') {
     listVariants(msg.url, msg.kind)
       .then(variants => sendResponse({ ok: true, variants }))

@@ -320,7 +320,7 @@ async function handleHlsDetected(tabId, item) {
     if (text.includes('#EXT-X-STREAM-INF')) {
       const variants = parseHlsMaster(text, item.url)
         .sort((a, b) => b.bandwidth - a.bandwidth)
-        .map(v => ({ index: v.index, bandwidth: v.bandwidth, height: v.height, url: v.url, label: label(v) }));
+        .map(v => ({ index: v.index, bandwidth: v.bandwidth, height: v.height, url: v.url, audioUrl: v.audioUrl || '', label: label(v) }));
       const childUrls = parseHlsChildren(text, item.url);
       recordHlsChildren(tabId, childUrls);
       ensureHeaderRule(childUrls, item.reqHeaders);
@@ -719,26 +719,38 @@ async function executeJob(jobId, job, S, base) {
     }
 
     // HLS / DASH 純 JS 模式:先確保請求標頭規則生效,再交由隱藏的 offscreen document 執行
-    await ensureHeaderRule([job.url, job.variant?.url].filter(Boolean), effectiveHeaders);
+    await ensureHeaderRule([job.url, job.variant?.url, job.variant?.audioUrl].filter(Boolean), effectiveHeaders);
     await ensureOffscreen();
     offscreenActiveJobs.add(jobId);
     activeControllers.set(jobId, {
       cancel: () => chrome.runtime.sendMessage({ target: 'offscreen', type: 'cancel-job', jobId }).catch(() => {})
     });
     await updateJob(jobId, { mode: 'js', statusText: '解析串流中…' });
-    chrome.runtime.sendMessage({
+    const payload = {
       target: 'offscreen',
       type: 'run-job',
       jobId,
       job: { ...job, reqHeaders: effectiveHeaders },
       settings: S,
       base
-    }).catch(async err => {
+    };
+    let sent = false, lastErr = null;
+    for (let attempt = 0; attempt < 2 && !sent; attempt++) {
+      try {
+        await chrome.runtime.sendMessage(payload);
+        sent = true;
+      } catch (err) {
+        lastErr = err;
+        await sleep(200);
+        await ensureOffscreen();
+      }
+    }
+    if (!sent) {
       offscreenActiveJobs.delete(jobId);
       activeControllers.delete(jobId);
-      await updateJob(jobId, { status: 'error', statusText: '失敗: ' + (err?.message || 'offscreen 無法啟動') });
+      await updateJob(jobId, { status: 'error', statusText: '失敗: ' + (lastErr?.message || 'offscreen 無法啟動') });
       scheduleCloseOffscreen();
-    });
+    }
   } catch (e) {
     activeControllers.delete(jobId);
     cancelledJobs.delete(jobId);
@@ -780,6 +792,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.target !== 'background') return;
 
   if (msg.type === 'offscreen-ping') {
+    sendResponse({ ok: true });
     return;
   }
 
@@ -793,6 +806,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
     })();
+    sendResponse({ ok: true });
     return;
   }
 
@@ -830,6 +844,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const ctrl = activeControllers.get(jobId);
     if (ctrl) ctrl.cancel();
     else updateJob(jobId, { status: 'cancelled', statusText: '已取消' });
+    sendResponse({ ok: true });
     return;
   }
 
@@ -838,6 +853,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const idx = jobs.findIndex(j => j.id === msg.jobId && j.status !== 'running');
       if (idx >= 0) jobs.splice(idx, 1);
     });
+    sendResponse({ ok: true });
     return;
   }
 
@@ -847,11 +863,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (jobs[i].status !== 'running') jobs.splice(i, 1);
       }
     });
+    sendResponse({ ok: true });
     return;
   }
 
   if (msg.type === 'reveal-download' && msg.downloadId) {
     chrome.downloads.show(msg.downloadId);
+    sendResponse({ ok: true });
     return;
   }
 
@@ -864,6 +882,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         port.postMessage({ cmd: 'reveal_file', path: msg.path });
       } catch {}
     })();
+    sendResponse({ ok: true });
     return;
   }
 
@@ -875,11 +894,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         j.statusText = msg.statusText;
       }
     });
+    sendResponse({ ok: true });
     return;
   }
 
   if (msg.type === 'job-log') {
     appendLog(msg.jobId, msg.text);
+    sendResponse({ ok: true });
     return;
   }
 
@@ -913,6 +934,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     cancelledJobs.delete(msg.jobId);
     updateJob(msg.jobId, { status: 'done', percent: 100, statusText: msg.statusText || '完成' });
     scheduleCloseOffscreen();
+    sendResponse({ ok: true });
     return;
   }
 
@@ -922,6 +944,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     cancelledJobs.delete(msg.jobId);
     updateJob(msg.jobId, { status: 'cancelled', statusText: '已取消' });
     scheduleCloseOffscreen();
+    sendResponse({ ok: true });
     return;
   }
 
@@ -931,6 +954,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     cancelledJobs.delete(msg.jobId);
     updateJob(msg.jobId, { status: 'error', statusText: '失敗: ' + (msg.message || '未知錯誤') });
     scheduleCloseOffscreen();
+    sendResponse({ ok: true });
     return;
   }
 

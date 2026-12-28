@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Simple Video Downloader",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "偵測網頁中的影片 (mp4/webm/HLS/DASH) 並下載(不支援 DRM 內容)",
   "permissions": [
     "webRequest",
